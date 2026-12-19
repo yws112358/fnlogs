@@ -10,35 +10,42 @@ import (
 	"sync"
 )
 
-const appVersion = "1.1.5"
+const appVersion = "1.8.0"
 
 // Config 持久化在 TRIM_PKGETC/config.json，修改后立即生效（监听端口会热重建）。
 type Config struct {
 	// 采集
-	SyslogUDP   bool  `json:"syslog_udp"`
-	SyslogTCP   bool  `json:"syslog_tcp"`
-	SyslogPort  int   `json:"syslog_port"`
-	ExtraPorts  []int `json:"extra_ports"`
-	HTTPIngest  bool  `json:"http_ingest"`
+	SyslogUDP   bool   `json:"syslog_udp"`
+	SyslogTCP   bool   `json:"syslog_tcp"`
+	SyslogPort  int    `json:"syslog_port"`
+	ExtraPorts  []int  `json:"extra_ports"`
+	HTTPIngest  bool   `json:"http_ingest"`
 	IngestToken string `json:"ingest_token"`
-	AnonIngest  bool  `json:"anon_ingest"`
+	AnonIngest  bool   `json:"anon_ingest"`
 
 	// 文件采集（外部设备导出的日志文件 / 共享目录）
 	TailPaths     []string `json:"tail_paths"`
 	TailSyslogFmt bool     `json:"tail_syslog_format"`
+
+	// 飞牛OS 本地事件日志（只读 logger_data.db3）
+	FnosLocalLog bool `json:"fnos_local_log"`
+
+	// 语义转写：把英文 syslog 显示成中文短句；自定义规则优先于内置对照表
+	Humanize   bool        `json:"humanize"`
+	HumanRules []HumanRule `json:"human_rules"`
 
 	// 保留策略
 	RetentionDays int `json:"retention_days"`
 	MaxDBMB       int `json:"max_db_mb"`
 
 	// 其它
-	ReverseDNS bool   `json:"reverse_dns"`
+	ReverseDNS bool `json:"reverse_dns"`
 
 	// 设备归并：同一台设备换 IP（DHCP）后自动识别为同一台
-	AutoMerge      bool `json:"auto_merge"`
-	MergeWindowMin int  `json:"merge_window_min"`
-	WebPass    string `json:"web_password"`
-	Theme      string `json:"theme"`
+	AutoMerge      bool   `json:"auto_merge"`
+	MergeWindowMin int    `json:"merge_window_min"`
+	WebPass        string `json:"web_password"`
+	Theme          string `json:"theme"`
 
 	// 邮件通知（规则里选择 email 通道时使用）
 	SMTPHost string `json:"smtp_host"`
@@ -46,6 +53,16 @@ type Config struct {
 	SMTPUser string `json:"smtp_user"`
 	SMTPPass string `json:"smtp_pass"`
 	SMTPFrom string `json:"smtp_from"`
+}
+
+// HumanRule 一条自定义语义转写规则。
+// Pattern 是正则，Replacement 支持 $1/$2 捕获组；App 为空表示匹配所有程序。
+type HumanRule struct {
+	ID      string `json:"id"`
+	App     string `json:"app"`
+	Pattern string `json:"pattern"`
+	Replace string `json:"replace"`
+	Enabled bool   `json:"enabled"`
 }
 
 var (
@@ -59,21 +76,24 @@ var (
 
 func defaultCfg() Config {
 	return Config{
-		SyslogUDP:     true,
-		SyslogTCP:     true,
-		SyslogPort:    514,
-		ExtraPorts:    []int{5514},
-		HTTPIngest:    true,
-		IngestToken:   newToken(),
-		AnonIngest:    false,
-		TailPaths:     []string{},
-		TailSyslogFmt: true,
-		RetentionDays: 30,
-		MaxDBMB:       8192,
-		ReverseDNS:    false,
-		AutoMerge:     true,
+		SyslogUDP:      true,
+		SyslogTCP:      true,
+		SyslogPort:     514,
+		ExtraPorts:     []int{5514},
+		HTTPIngest:     true,
+		IngestToken:    newToken(),
+		AnonIngest:     false,
+		TailPaths:      []string{},
+		TailSyslogFmt:  true,
+		FnosLocalLog:   false,
+		Humanize:       true,
+		HumanRules:     []HumanRule{},
+		RetentionDays:  30,
+		MaxDBMB:        8192,
+		ReverseDNS:     false,
+		AutoMerge:      true,
 		MergeWindowMin: 15,
-		Theme:         "auto",
+		Theme:          "auto",
 	}
 }
 
@@ -127,6 +147,9 @@ func loadCfg() {
 	}
 	if cfg.ExtraPorts == nil {
 		cfg.ExtraPorts = []int{}
+	}
+	if cfg.HumanRules == nil {
+		cfg.HumanRules = []HumanRule{}
 	}
 	cfgMu.Lock()
 	curCfg = cfg

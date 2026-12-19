@@ -302,6 +302,20 @@ pre.code .cp {
 .modal .sub { color: var(--dim-2); font-size: 12px; margin-bottom: 16px; }
 .modal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 
+/* 语义转写对照表 */
+.modal.wide { width: min(900px, calc(100vw - 40px)); }
+.hm-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.hm-table th, .hm-table td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.hm-table th { color: var(--dim-2); font-weight: 500; position: sticky; top: 0; background: var(--card); }
+.hm-table td.mono { font-family: var(--mono); color: var(--dim); word-break: break-all; }
+.hm-group { color: var(--accent); font-size: 11px; font-weight: 600; }
+.hm-scroll { max-height: 46vh; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+.hm-rule { display: grid; grid-template-columns: 28px 110px 1fr 1fr 30px; gap: 6px; align-items: center; margin-bottom: 6px; }
+.hm-rule input[type=text] { width: 100%; box-sizing: border-box; }
+.hm-test { display: grid; grid-template-columns: 120px 1fr auto; gap: 8px; margin-top: 10px; }
+.hm-out { margin-top: 8px; padding: 9px 11px; border-radius: 8px; background: var(--card-2); font-size: 12.5px; line-height: 1.6; }
+.hm-out b { color: var(--accent); }
+
 /* ---------- toast ---------- */
 #toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 80; }
 .toast {

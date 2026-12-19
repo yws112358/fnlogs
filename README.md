@@ -1,8 +1,10 @@
 # 日志中心 · fnlogs（飞牛 fnOS 原生 fpk）
 
+> **项目说明**：本仓库是 [yws112358/fnlogs](https://github.com/yws112358/fnlogs)，从上游 [smiledeg/fnlogs](https://github.com/smiledeg/fnlogs) fork 而来。上游项目负责基础功能，本 fork 在此基础上新增「记录飞牛OS本地日志」等本地化功能，后续更新与安装包发布以本仓库为准。
+
 把这台飞牛 NAS 变成局域网里的 **syslog 服务器 + 日志归档库**：路由器、交换机、AP、摄像头、Linux 主机、Docker 容器的日志统一收进来，长期落盘，按天/按容量自动清理，用浏览器就能检索、看实时流、配告警。
 
-- 下载：见 [Releases](https://github.com/smiledeg/fnlogs/releases)（`fnlogs_<版本>_all.fpk`，x86_64 + arm64 双架构）
+- 下载：见 [Releases](https://github.com/yws112358/fnlogs/releases)（`fnlogs_<版本>_all.fpk`，x86_64 + arm64 双架构）
 - 入口：`http://<NAS>:8622/app/fnlogs/`，或飞牛桌面图标（走统一网关 `/app/fnlogs`）
 - 数据：`/vol1/@appdata/fnlogs/logs.db`（SQLite 单文件，含 WAL）
 
@@ -43,6 +45,7 @@ SQLite FTS5 的 `unicode61` 分词器对中文是"整段当一个词"，搜"状�
 - TCP 支持两种分帧：**RFC 6587 octet-counting**（`<长度> <报文>`）与换行分帧，按首字节自动判别
 - **HTTP 写入** `POST /api/ingest`（JSON / 纯文本 / GET 查询参数），带 token 鉴权
 - **日志文件监视**：轮询共享目录里的文件（支持通配符），按 syslog 解析或整行入库，记录偏移量，断点续读、自动处理轮转
+- **飞牛OS 本地日志**（设置 → 采集通道 → 记录飞牛OS本地日志）：只读 `/usr/trim/var/eventlogger_service/logger_data.db3` 的 `log` 表，按自增 id 增量导入系统事件（登录、文件操作、应用崩溃等），正文渲染成中文可读短句（如「admin 通过 SMB 删除了文件「xxx」」），原始 JSON 保留在「原始报文」里；归到设备 `fnos@local`，自动进入设备/检索/导出/告警体系；首次开启只接新事件，不回溯历史库
 
 **设备识别**
 - 设备以「主机名 + IP」联合识别：两台同名设备（批量部署的摄像头、出厂默认名的 AP）各自独立显示，
@@ -57,6 +60,8 @@ SQLite FTS5 的 `unicode61` 分词器对中文是"整段当一个词"，搜"状�
 - 格式：CSV（带 BOM，Excel 直接开）/ TXT（超大日志推荐，Excel 单表上限 104 万行）/ JSON
 
 **存储与检索**
+- 常见 syslog 报文自动转写成中文短句：定时任务、DHCP 地址分配、网口 up/down、SSH/管理页登录、认证成功/失败、防火墙重载、DDNS、SMART 硬盘温度、systemd 服务启停、PVE 进程等；英文原文完整保留在「原始报文」里，未收录的报文保持原样
+- **语义转写对照表**（设置 → 采集通道 → 查看/编辑语义转写对照表）：内置 26 条规则只读展示，可自定义「适用程序 / 匹配正则 / 替换为」（支持 `$1` 捕获组），自定义优先；带实时测试框，填一条原文即可看到转写结果与命中来源。开关在「语义转写」勾选框，关闭后所有通道显示原文
 - SQLite + WAL，批量提交（250 ms / 1024 条），写入永不阻塞读
 - FTS5 trigram 全文索引（msg / host / app），支持多词 AND、短语引号
 - 正则检索（Go 侧过滤，带扫描上限提示）

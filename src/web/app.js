@@ -601,6 +601,8 @@ async function loadConfig() {
     $('#cfToken').value = c.ingest_token || '';
     $('#cfTail').value = (c.tail_paths || []).join('\n');
     $('#cfTailFmt').checked = !!c.tail_syslog_format;
+    $('#cfFnosLocal').checked = !!c.fnos_local_log;
+    $('#cfHumanize').checked = c.humanize !== false;
     $('#cfDNS').checked = !!c.reverse_dns;
     $('#cfRet').value = c.retention_days;
     $('#cfMax').value = c.max_db_mb;
@@ -612,8 +614,8 @@ async function loadConfig() {
     $('#cfSMTPFrom').value = c.smtp_from || '';
 
     const st = r.status || {};
-    const running = Object.entries(st).filter(([, v]) => v === '监听中').map(([k]) => k.replace('/', ' '));
-    const bad = Object.entries(st).filter(([, v]) => v !== '监听中');
+    const running = Object.entries(st).filter(([, v]) => String(v).startsWith('监听中')).map(([k]) => k.replace('/', ' '));
+    const bad = Object.entries(st).filter(([, v]) => !String(v).startsWith('监听中'));
     $('#ingStatus').innerHTML = bad.length
       ? `<span style="color:#ff8f9d">${bad.map(([k, v]) => esc(k + ' ' + v)).join('；')}</span>`
       : `运行中：${running.join('、') || '未监听'}`;
@@ -695,6 +697,8 @@ async function saveConfig() {
     ingest_token: $('#cfToken').value.trim(),
     tail_paths: $('#cfTail').value.split('\n').map(s => s.trim()).filter(Boolean),
     tail_syslog_format: $('#cfTailFmt').checked,
+    fnos_local_log: $('#cfFnosLocal').checked,
+    humanize: $('#cfHumanize').checked,
     reverse_dns: $('#cfDNS').checked,
     retention_days: Number($('#cfRet').value) || 30,
     max_db_mb: Number($('#cfMax').value) || 8192,
@@ -708,7 +712,7 @@ async function saveConfig() {
   try {
     const r = await api('config', c);
     state.cfg = c;
-    const bad = Object.entries(r.status || {}).filter(([, v]) => v !== '监听中');
+    const bad = Object.entries(r.status || {}).filter(([, v]) => !String(v).startsWith('监听中'));
     toast(bad.length ? '已保存，但部分通道未启动：' + bad.map(([k, v]) => k + ' ' + v).join('；') : '设置已保存并生效');
     loadConfig();
   } catch (e) { toast('保存失败：' + e.message, true); }
@@ -783,6 +787,143 @@ function uiDialog(opt) {
 async function uiConfirm(body, okText = '确定', danger = true) {
   const r = await uiDialog({ title: '请确认', body, okText, danger });
   return !!r;
+}
+
+/* ---------------- 语义转写对照表 ----------------
+ * 内置规则只读展示；自定义规则可增删改，自定义优先于内置。
+ * 支持实时测试一条报文会被转成什么，避免正则写错却看不出来。
+ */
+async function openHumanTable() {
+  let data;
+  try { data = await api('humanize'); }
+  catch (e) { toast('读取对照表失败：' + e.message, true); return; }
+
+  const builtin = data.builtin || [];
+  // 自定义规则以 state.cfg 为准（设置页保存时一并提交），拷贝一份避免直接改状态
+  let rules = JSON.parse(JSON.stringify(state.cfg?.human_rules || []));
+  if (!Array.isArray(rules)) rules = [];
+
+  const wrap = document.createElement('div');
+  wrap.className = 'mask show';
+  const groups = [];
+  builtin.forEach(x => { if (!groups.includes(x.group)) groups.push(x.group); });
+  const builtinHtml = groups.map(g => `
+    <div style="margin:10px 0 5px" class="hm-group">${esc(g)}</div>
+    <table class="hm-table"><thead><tr><th style="width:48%">原文特征（示例）</th><th>显示为</th></tr></thead>
+    <tbody>${builtin.filter(x => x.group === g).map(x =>
+      `<tr><td class="mono">${esc(x.pattern)}</td><td>${esc(x.output)}</td></tr>`).join('')}</tbody></table>
+  `).join('');
+
+  wrap.innerHTML = `
+    <div class="modal wide">
+      <h3>语义转写对照表</h3>
+      <div class="sub">内置规则把常见英文日志显示成中文短句（下方只读）；自定义规则优先，命中的第一条生效。原文始终保留在「展开 → 原始报文」里。</div>
+      <div class="tabs" id="hmTabs">
+        <button data-tab="custom" class="on">自定义规则</button>
+        <button data-tab="builtin">内置对照表（${builtin.length}）</button>
+      </div>
+      <div data-pane="custom">
+        <div class="hint-tip" style="margin-bottom:8px">
+          每行一条：适用程序留空表示所有程序；匹配正则用 Go 正则语法，替换为支持 <b>$1</b> 捕获组。例：程序 <b>CRON</b>，匹配 <b>session opened for user (\\w+)</b>，替换为 <b>定时任务会话创建：$1</b>
+        </div>
+        <div class="hm-scroll" style="max-height:34vh">
+          <div id="hmRules"></div>
+        </div>
+        <button class="btn ghost sm" id="hmAdd" style="margin-top:8px">+ 添加规则</button>
+        <div class="hm-test">
+          <label class="fld"><span>适用程序（测试）</span><input type="text" id="hmTestApp" placeholder="留空=所有"></label>
+          <label class="fld"><span>原文（测试）</span><input type="text" id="hmTestMsg" placeholder="贴一条原始日志正文"></label>
+          <button class="btn ghost" id="hmTestBtn" style="align-self:end">测试</button>
+        </div>
+        <div class="hm-out" id="hmOut">点「测试」查看转写效果与命中来源。</div>
+      </div>
+      <div data-pane="builtin" style="display:none"><div class="hm-scroll">${builtinHtml || '<div class="empty">暂无内置规则</div>'}</div></div>
+      <div class="actions">
+        <button class="btn ghost" data-act="cancel">取消</button>
+        <button class="btn" data-act="save">保存规则</button>
+      </div>
+    </div>`;
+  document.body.appendChild(wrap);
+
+  const ruleRow = (r, i) => `
+    <div class="hm-rule" data-i="${i}">
+      <input type="checkbox" data-k="enabled" title="启用" ${r.enabled ? 'checked' : ''}>
+      <input type="text" data-k="app" value="${esc(r.app || '')}" placeholder="程序(可空)">
+      <input type="text" data-k="pattern" value="${esc(r.pattern || '')}" placeholder="匹配正则">
+      <input type="text" data-k="replace" value="${esc(r.replace || '')}" placeholder="替换为">
+      <button class="btn ghost sm" data-del="${i}" title="删除">×</button>
+    </div>`;
+  const renderRules = () => {
+    $('#hmRules', wrap).innerHTML = rules.length
+      ? rules.map(ruleRow).join('')
+      : '<div class="empty" style="padding:14px">还没有自定义规则，点「添加规则」新建一条。</div>';
+  };
+  const collectRules = () => {
+    const out = [];
+    $$('.hm-rule', wrap).forEach(row => {
+      const i = Number(row.dataset.i);
+      const v = k => (row.querySelector(`[data-k="${k}"]`) || {}).value || '';
+      out.push({
+        id: rules[i]?.id || '',
+        enabled: row.querySelector('[data-k="enabled"]').checked,
+        app: v('app').trim(), pattern: v('pattern'), replace: v('replace'),
+      });
+    });
+    return out;
+  };
+  renderRules();
+
+  const close = () => { wrap.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = e => { if (e.key === 'Escape') close(); };
+
+  // Tab 切换
+  $('#hmTabs', wrap).onclick = e => {
+    const b = e.target.closest('button[data-tab]'); if (!b) return;
+    $$('#hmTabs button', wrap).forEach(x => x.classList.toggle('on', x === b));
+    $$('[data-pane]', wrap).forEach(p => p.style.display = p.dataset.pane === b.dataset.tab ? '' : 'none');
+  };
+  // 增删规则
+  $('#hmAdd', wrap).onclick = () => {
+    rules = collectRules();
+    rules.push({ id: 'r' + Date.now(), enabled: true, app: '', pattern: '', replace: '' });
+    renderRules();
+  };
+  $('#hmRules', wrap).onclick = e => {
+    const del = e.target.closest('button[data-del]'); if (!del) return;
+    rules = collectRules();
+    rules.splice(Number(del.dataset.del), 1);
+    renderRules();
+  };
+  // 实时测试
+  $('#hmTestBtn', wrap).onclick = async () => {
+    const body = {
+      app: ($('#hmTestApp', wrap).value || '').trim(),
+      msg: $('#hmTestMsg', wrap).value || '',
+      use_builtin: $('#cfHumanize')?.checked !== false,
+      rules: collectRules(),
+    };
+    try {
+      const r = await api('humanize/test', body);
+      $('#hmOut', wrap).innerHTML = `<b>${esc(r.source)}</b><br>${esc(r.out)}`;
+    } catch (e) { $('#hmOut', wrap).textContent = '测试失败：' + e.message; }
+  };
+  // 关闭 / 保存
+  wrap.addEventListener('click', async e => {
+    if (e.target === wrap) close();
+    const act = e.target.closest('button[data-act]'); if (!act) return;
+    if (act.dataset.act === 'cancel') { close(); return; }
+    rules = collectRules();
+    // 丢弃完全空白的规则
+    rules = rules.filter(r => r.pattern.trim() || r.replace.trim());
+    state.cfg.human_rules = rules;
+    close();
+    try {
+      const r = await api('config', state.cfg);
+      state.cfg = r.config || state.cfg;
+      toast('转写规则已保存并生效');
+    } catch (err) { toast('保存失败：' + err.message, true); }
+  });
+  document.addEventListener('keydown', onKey);
 }
 
 /* ---------------- 下载 ---------------- */
@@ -912,6 +1053,7 @@ function bindEvents() {
 
   $('#cfSave').onclick = saveConfig;
   $('#cfReload').onclick = loadConfig;
+  $('#cfHumanTable').onclick = openHumanTable;
   $('#cfTokenCopy').onclick = () => navigator.clipboard.writeText($('#cfToken').value).then(() => toast('Token 已复制'));
   $('#cfTokenNew').onclick = () => {
     const arr = new Uint8Array(12);
@@ -956,7 +1098,7 @@ async function maintenance(action) {
   try {
     const st = await api('status');
     const p = $('#healthPill');
-    const bad = Object.entries(st.status || {}).filter(([, v]) => v !== '监听中');
+    const bad = Object.entries(st.status || {}).filter(([, v]) => !String(v).startsWith('监听中'));
     if (bad.length) {
       p.classList.add('warn');
       p.querySelector('span').textContent = '部分通道未启动';

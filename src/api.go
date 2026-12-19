@@ -59,6 +59,8 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/alerts", a.handleAlertsClear)
 	mux.HandleFunc("GET /api/config", a.handleConfigGet)
 	mux.HandleFunc("POST /api/config", a.handleConfigSave)
+	mux.HandleFunc("GET /api/humanize", a.handleHumanizeGet)
+	mux.HandleFunc("POST /api/humanize/test", a.handleHumanizeTest)
 	mux.HandleFunc("GET /api/status", a.handleStatus)
 	mux.HandleFunc("POST /api/maintenance", a.handleMaintenance)
 	mux.HandleFunc("GET /api/ingest", a.ing.HandleHTTPIngest)
@@ -743,16 +745,42 @@ func (a *App) handleConfigSave(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true, "status": a.ing.Status()})
 }
 
+// 语义转写对照表：内置清单只读，自定义规则从 config 读（随设置页保存）。
+func (a *App) handleHumanizeGet(w http.ResponseWriter, r *http.Request) {
+	cfg := getCfg()
+	writeJSON(w, map[string]any{
+		"enabled": cfg.Humanize,
+		"builtin": builtinHumanRules(),
+		"custom":  cfg.HumanRules,
+	})
+}
+
+// 实时测试一条报文会被如何转写。body: {app,msg,use_builtin,rules}
+func (a *App) handleHumanizeTest(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		App        string      `json:"app"`
+		Msg        string      `json:"msg"`
+		UseBuiltin bool        `json:"use_builtin"`
+		Rules      []HumanRule `json:"rules"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		fail(w, 400, "参数错误："+err.Error())
+		return
+	}
+	out, source := HumanizeEntry(body.App, body.Msg, body.UseBuiltin, body.Rules)
+	writeJSON(w, map[string]any{"out": out, "source": source})
+}
+
 func (a *App) handleStatus(w http.ResponseWriter, r *http.Request) {
 	st, _ := a.store.Stats()
 	writeJSON(w, map[string]any{
-		"version":   appVersion,
-		"status":    a.ing.Status(),
-		"stats":     st,
-		"subs":      a.hub.Count(),
-		"uptime_s":  int64(time.Since(startedAt).Seconds()),
-		"db_path":   dbPath(),
-		"sys_arch":  archName(),
+		"version":  appVersion,
+		"status":   a.ing.Status(),
+		"stats":    st,
+		"subs":     a.hub.Count(),
+		"uptime_s": int64(time.Since(startedAt).Seconds()),
+		"db_path":  dbPath(),
+		"sys_arch": archName(),
 	})
 }
 
@@ -774,7 +802,7 @@ func (a *App) handleMaintenance(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, map[string]any{
-			"ok": true,
+			"ok":      true,
 			"message": fmt.Sprintf("已压缩：%.0f MB → %.0f MB", before, after),
 		})
 	case "clear":

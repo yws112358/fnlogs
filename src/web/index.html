@@ -212,6 +212,7 @@
               <label class="check"><input type="checkbox" id="cfTCP">接收 TCP syslog</label>
               <label class="check"><input type="checkbox" id="cfHTTP">允许 HTTP 写入</label>
               <label class="check"><input type="checkbox" id="cfAnon">允许匿名写入</label>
+              <label class="check" title="只读采集 /usr/trim/var/eventlogger_service/logger_data.db3（不修改系统数据库）"><input type="checkbox" id="cfFnosLocal">记录飞牛OS本地日志</label>
             </div>
             <label class="fld"><span>写入 Token（HTTP 通道校验）</span>
               <div style="display:flex;gap:8px">
@@ -242,6 +243,13 @@
               <button class="btn ghost sm" id="mntPrune">立即执行保留策略</button>
               <button class="btn ghost sm" id="mntVacuum">压缩数据库</button>
               <button class="btn danger sm" id="mntClear">清空全部日志</button>
+            </div>
+            <div style="border-top:1px solid var(--line);padding-top:12px;display:flex;flex-direction:column;gap:8px">
+              <label class="check" title="把常见英文日志显示成中文短句，原文仍可在「展开」里查看"><input type="checkbox" id="cfHumanize">语义转写（人类可读展示）</label>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <button class="btn ghost sm" id="cfHumanTable">查看/编辑语义转写对照表</button>
+                <span class="hint">内置 + 自定义规则，自定义优先；可实时测试</span>
+              </div>
             </div>
           </div>
         </div>

@@ -1,0 +1,431 @@
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+// humanizeSyslog 把常见的 syslog 英文报文转写成人类可读的中文短句。
+// 只改 Msg，原文保留在 Raw（前端「展开」里可查看），不丢信息。
+// 覆盖家用/小团队最常见的 PVE、OpenWrt/iStoreOS、systemd、SSH、DHCP 等；
+// 未收录的报文保持原样。
+func humanizeSyslog(e *Entry) {
+	if e == nil || e.Msg == "" {
+		return
+	}
+	// 自定义规则优先：命中即采用，不再走内置/后续规则。
+	if s, ok := applyHumanRules(e.App, e.Msg, getCfg().HumanRules); ok {
+		e.Msg = s
+		return
+	}
+	app := strings.ToLower(e.App)
+	s := strings.TrimSpace(e.Msg)
+
+	// 去掉内核时间戳前缀：[4116185.736889] xxx
+	if m := reKernelTs.FindStringSubmatch(s); len(m) > 0 {
+		s = strings.TrimSpace(m[1])
+	}
+
+	out := ""
+	switch {
+	case app == "cron" || strings.HasPrefix(s, "pam_unix(cron:session)") || strings.HasPrefix(s, "(root) CMD"):
+		out = humanCron(s)
+	case strings.HasPrefix(s, "DHCPACK") || strings.HasPrefix(s, "DHCPREQUEST") ||
+		strings.HasPrefix(s, "DHCPOFFER") || strings.HasPrefix(s, "DHCPDISCOVER") ||
+		strings.HasPrefix(s, "DHCPNAK") || strings.HasPrefix(s, "DHCPRELEASE"):
+		out = humanDHCP(s)
+	case app == "smartd":
+		out = humanSmart(s)
+	case strings.Contains(s, "Link is Up") || strings.Contains(s, "Link is Down") ||
+		(strings.Contains(s, "entered") && strings.Contains(s, "state") && strings.Contains(s, "port")):
+		out = humanNetlink(s)
+	case strings.HasPrefix(s, "Stopped ") || strings.HasPrefix(s, "Started ") ||
+		strings.HasPrefix(s, "Removed slice") || strings.Contains(s, "Consumed ") && strings.Contains(s, "CPU time") ||
+		strings.HasSuffix(s, "Deactivated successfully.") || s == "Reloading...":
+		out = humanSystemd(s)
+	case strings.Contains(s, "authentication failure") || strings.Contains(s, "successful auth") ||
+		strings.Contains(s, "Password auth succeeded") || strings.Contains(s, "session opened for user") ||
+		strings.Contains(s, "session closed for user") || strings.Contains(s, "accepted login") ||
+		strings.Contains(s, "Connection closed by") || strings.Contains(s, "Child connection from"):
+		out = humanAuth(s)
+	case strings.HasPrefix(s, "Interface '") || strings.HasPrefix(s, "Network device '") ||
+		strings.HasPrefix(s, "Reloading firewall"):
+		out = humanIfFirewall(s)
+	case strings.Contains(s, "DDNS provider failed") || strings.Contains(s, "Updating IP at DDNS"):
+		out = humanDDNS(s)
+	case strings.Contains(s, "auth key pair too old") || strings.Contains(s, "rotating"):
+		out = "认证密钥老化，正在轮换"
+	case strings.HasPrefix(s, "worker ") && (strings.HasSuffix(s, "finished") || strings.HasSuffix(s, "started") || s == "worker exit"):
+		out = humanWorker(s)
+	}
+	if out != "" {
+		e.Msg = out
+	}
+}
+
+var reKernelTs = regexp.MustCompile(`^\[[\d.]+\]\s+(.+)$`)
+
+func humanCron(s string) string {
+	if strings.HasPrefix(s, "pam_unix(cron:session): session opened") {
+		return "定时任务会话创建（root）"
+	}
+	if strings.HasPrefix(s, "pam_unix(cron:session): session closed") {
+		return "定时任务会话结束（root）"
+	}
+	if m := reCronCMD.FindStringSubmatch(s); len(m) > 1 {
+		cmd := strings.TrimSpace(m[1])
+		return "执行定时任务：" + shortCmd(cmd)
+	}
+	return ""
+}
+
+var reCronCMD = regexp.MustCompile(`^\([^)]*\)\s+CMD\s+\((.*)\)$`)
+
+// shortCmd 把常见定时任务脚本名换成中文，其余只取脚本名避免长串刷屏。
+func shortCmd(cmd string) string {
+	known := map[string]string{
+		"/usr/local/bin/disk-idle-sleep.sh":                    "硬盘空闲休眠检查",
+		"command -v debian-sa1 > /dev/null && debian-sa1 1 1":  "系统活动数据采样",
+		"command -v debian-sa1 > /dev/null && debian-sa1 60 2": "系统活动数据采样",
+		"cd / && run-parts --report /etc/cron.hourly":          "每小时定时任务",
+		"cd / && run-parts --report /etc/cron.daily":           "每日定时任务",
+	}
+	if v, ok := known[cmd]; ok {
+		return v
+	}
+	// 取路径最后一段或命令首词
+	if i := strings.LastIndexByte(cmd, '/'); i >= 0 && i < len(cmd)-1 {
+		return cmd[i+1:]
+	}
+	if i := strings.IndexByte(cmd, ' '); i > 0 {
+		return cmd[:i]
+	}
+	return cmd
+}
+
+var reDHCP = regexp.MustCompile(`^(DHCP[A-Z]+)(?:\(([^)]+)\))?\s+(\S+)\s+([0-9a-fA-F:]+)(?:\s+(.+))?$`)
+
+func humanDHCP(s string) string {
+	m := reDHCP.FindStringSubmatch(s)
+	if len(m) == 0 {
+		return ""
+	}
+	kind, iface, ip, mac, name := m[1], m[2], m[3], m[4], m[5]
+	name = strings.TrimSpace(name)
+	who := name
+	if who == "" {
+		who = mac
+	}
+	verb := map[string]string{
+		"DHCPDISCOVER": "发现设备",
+		"DHCPOFFER":    "为设备保留地址",
+		"DHCPREQUEST":  "设备请求地址",
+		"DHCPACK":      "确认地址给",
+		"DHCPNAK":      "拒绝地址给",
+		"DHCPRELEASE":  "设备释放地址",
+	}[kind]
+	if verb == "" {
+		verb = kind
+	}
+	net := ""
+	if iface != "" {
+		net = "（" + iface + "）"
+	}
+	return fmt.Sprintf("%s %s：%s%s", verb, who, ip, net)
+}
+
+func humanSmart(s string) string {
+	if strings.Contains(s, "Temperature_Celsius changed from") {
+		if m := reSmartTemp.FindStringSubmatch(s); len(m) > 2 {
+			return fmt.Sprintf("硬盘温度变化：%s°C → %s°C", m[1], m[2])
+		}
+	}
+	if strings.Contains(s, "STANDBY mode, suspending checks") {
+		return "硬盘进入待机，暂停 SMART 检查"
+	}
+	if strings.Contains(s, "back in ACTIVE or IDLE mode") {
+		return "硬盘恢复活动，继续 SMART 检查"
+	}
+	return ""
+}
+
+var reSmartTemp = regexp.MustCompile(`changed from (\d+) to (\d+)`)
+
+func humanNetlink(s string) string {
+	if strings.Contains(s, "Link is Up") {
+		if m := reIface.FindStringSubmatch(s); len(m) > 1 {
+			return "网口已连接：" + m[1]
+		}
+		return "网口已连接"
+	}
+	if strings.Contains(s, "Link is Down") {
+		if m := reIface.FindStringSubmatch(s); len(m) > 1 {
+			return "网口已断开：" + m[1]
+		}
+		return "网口已断开"
+	}
+	if m := reBridge.FindStringSubmatch(s); len(m) > 4 {
+		state := map[string]string{
+			"forwarding": "进入转发状态", "blocking": "进入阻塞状态", "disabled": "已禁用",
+		}[m[4]]
+		if state == "" {
+			state = m[4]
+		}
+		return fmt.Sprintf("网桥 %s 端口 %s(%s) %s", m[1], m[2], m[3], state)
+	}
+	if strings.Contains(s, "adding VLAN 0") {
+		return "网卡加入 VLAN"
+	}
+	return ""
+}
+
+var reIface = regexp.MustCompile(`^(\S+):\s+Link is`)
+var reBridge = regexp.MustCompile(`^(\S+): port (\d+)\((\S+)\) entered (\w+) state`)
+
+func humanSystemd(s string) string {
+	if m := reSystemdStop.FindStringSubmatch(s); len(m) > 1 {
+		return "已停止服务：" + m[1]
+	}
+	if m := reSystemdStart.FindStringSubmatch(s); len(m) > 1 {
+		return "已启动服务：" + m[1]
+	}
+	if strings.HasPrefix(s, "Removed slice") {
+		return "已移除用户会话组"
+	}
+	if m := reDeactivated.FindStringSubmatch(s); len(m) > 1 {
+		return "服务已停止：" + m[1]
+	}
+	if s == "Reloading..." {
+		return "服务配置重载中"
+	}
+	if strings.Contains(s, "Consumed ") && strings.Contains(s, "CPU time") {
+		return "会话资源回收（CPU/内存统计）"
+	}
+	return ""
+}
+
+var reSystemdStop = regexp.MustCompile(`^Stopped\s+(.+?)(?:\s+-\s+.+)?$`)
+var reSystemdStart = regexp.MustCompile(`^Started\s+(.+?)(?:\s+-\s+.+)?$`)
+var reDeactivated = regexp.MustCompile(`^(\S+):\s+Deactivated successfully\.`)
+
+func humanWorker(s string) string {
+	if s == "worker exit" {
+		return "Web 服务进程已退出"
+	}
+	if m := reWorkerNum.FindStringSubmatch(s); len(m) > 1 {
+		if strings.HasSuffix(s, "started") {
+			return "Web 服务进程已启动（" + m[1] + "）"
+		}
+		return "Web 服务进程已结束（" + m[1] + "）"
+	}
+	return ""
+}
+
+var reWorkerNum = regexp.MustCompile(`^worker\s+(\S+)`)
+
+func humanAuth(s string) string {
+	if strings.Contains(s, "authentication failure") {
+		if m := reAuthFail.FindStringSubmatch(s); len(m) > 2 {
+			return fmt.Sprintf("登录验证失败：%s 从 %s", m[2], m[1])
+		}
+		return "登录验证失败"
+	}
+	if strings.Contains(s, "successful auth") {
+		return "登录验证成功（root@pam）"
+	}
+	if strings.Contains(s, "Password auth succeeded") {
+		if m := reDropbearAuth.FindStringSubmatch(s); len(m) > 2 {
+			return fmt.Sprintf("SSH 登录成功：%s 从 %s", m[1], m[2])
+		}
+		return "SSH 登录成功"
+	}
+	if strings.Contains(s, "accepted login") {
+		if m := reUhttpd.FindStringSubmatch(s); len(m) > 2 {
+			return fmt.Sprintf("管理页面登录：%s 从 %s", m[1], m[2])
+		}
+		return "管理页面登录成功"
+	}
+	if strings.Contains(s, "session opened for user") {
+		if m := reSessionOpen.FindStringSubmatch(s); len(m) > 1 {
+			return "会话建立：" + m[1]
+		}
+		return "会话建立"
+	}
+	if strings.Contains(s, "session closed for user") {
+		return "会话结束"
+	}
+	if strings.Contains(s, "Connection closed by") {
+		if m := reConnClosed.FindStringSubmatch(s); len(m) > 1 {
+			return "SSH 连接断开：" + m[1]
+		}
+		return "SSH 连接断开"
+	}
+	if strings.Contains(s, "Child connection from") {
+		return "SSH 连接建立"
+	}
+	return ""
+}
+
+var reAuthFail = regexp.MustCompile(`rhost=(?:::ffff:)?(\S+)\s+user=(\S+)`)
+var reDropbearAuth = regexp.MustCompile(`Password auth succeeded for '([^']+)' from (\S+)`)
+var reUhttpd = regexp.MustCompile(`accepted login on \S+ for (\S+) from (\S+)`)
+var reSessionOpen = regexp.MustCompile(`session opened for user (\S+)`)
+var reConnClosed = regexp.MustCompile(`Connection closed by (\S+)`)
+
+func humanIfFirewall(s string) string {
+	if m := reIfaceUp.FindStringSubmatch(s); len(m) > 1 {
+		return "网络接口已连接：" + m[1]
+	}
+	if m := reDevUp.FindStringSubmatch(s); len(m) > 1 {
+		return "网络设备已连接：" + m[1]
+	}
+	if m := reDevDown.FindStringSubmatch(s); len(m) > 1 {
+		return "网络设备已断开：" + m[1]
+	}
+	if m := reFwReload.FindStringSubmatch(s); len(m) > 1 {
+		return "防火墙已重载（" + m[1] + " 网络变化）"
+	}
+	return ""
+}
+
+var reIfaceUp = regexp.MustCompile(`^Interface '([^']+)' is now up$`)
+var reDevUp = regexp.MustCompile(`^Network device '([^']+)' link is up$`)
+var reDevDown = regexp.MustCompile(`^Network device '([^']+)' link is down$`)
+var reFwReload = regexp.MustCompile(`^Reloading firewall due to ifup of (\S+)`)
+
+func humanDDNS(s string) string {
+	if strings.Contains(s, "failed") {
+		if m := reDDNS.FindStringSubmatch(s); len(m) > 1 {
+			return fmt.Sprintf("动态域名更新失败：%s（重试）", m[1])
+		}
+		return "动态域名更新失败"
+	}
+	return ""
+}
+
+var reDDNS = regexp.MustCompile(`^(\S+):\s+Updating IP at DDNS provider failed`)
+
+// ---- 自定义语义转写规则 ----
+
+// applyHumanRules 依次尝试启用的自定义规则，命中第一条即返回替换结果。
+func applyHumanRules(app, msg string, rules []HumanRule) (string, bool) {
+	for _, r := range rules {
+		if !r.Enabled || r.Pattern == "" {
+			continue
+		}
+		if r.App != "" && !strings.EqualFold(strings.TrimSpace(r.App), app) {
+			continue
+		}
+		re, err := regexp.Compile(r.Pattern)
+		if err != nil {
+			continue
+		}
+		if !re.MatchString(msg) {
+			continue
+		}
+		out := re.ReplaceAllString(msg, r.Replace)
+		if out == "" {
+			out = r.Replace
+		}
+		return out, true
+	}
+	return "", false
+}
+
+// HumanizeEntry 供「语义转写对照表」对话框实时测试：对一条 (app, msg) 返回转写结果与来源。
+func HumanizeEntry(app, msg string, useBuiltin bool, rules []HumanRule) (out, source string) {
+	if s, ok := applyHumanRules(app, msg, rules); ok {
+		return s, "自定义规则"
+	}
+	if useBuiltin {
+		e := &Entry{App: app, Msg: msg}
+		humanizeSyslogForTest(e)
+		if e.Msg != msg {
+			return e.Msg, "内置对照表"
+		}
+	}
+	return msg, "未命中（保持原文）"
+}
+
+// humanizeSyslogForTest 与 emit 用的 humanizeSyslog 同源。
+func humanizeSyslogForTest(e *Entry) {
+	app := strings.ToLower(e.App)
+	s := strings.TrimSpace(e.Msg)
+	if m := reKernelTs.FindStringSubmatch(s); len(m) > 0 {
+		s = strings.TrimSpace(m[1])
+	}
+	out := ""
+	switch {
+	case app == "cron" || strings.HasPrefix(s, "pam_unix(cron:session)") || strings.HasPrefix(s, "(root) CMD"):
+		out = humanCron(s)
+	case strings.HasPrefix(s, "DHCPACK") || strings.HasPrefix(s, "DHCPREQUEST") ||
+		strings.HasPrefix(s, "DHCPOFFER") || strings.HasPrefix(s, "DHCPDISCOVER") ||
+		strings.HasPrefix(s, "DHCPNAK") || strings.HasPrefix(s, "DHCPRELEASE"):
+		out = humanDHCP(s)
+	case app == "smartd":
+		out = humanSmart(s)
+	case strings.Contains(s, "Link is Up") || strings.Contains(s, "Link is Down") ||
+		(strings.Contains(s, "entered") && strings.Contains(s, "state") && strings.Contains(s, "port")):
+		out = humanNetlink(s)
+	case strings.HasPrefix(s, "Stopped ") || strings.HasPrefix(s, "Started ") ||
+		strings.HasPrefix(s, "Removed slice") || strings.Contains(s, "Consumed ") && strings.Contains(s, "CPU time") ||
+		strings.HasSuffix(s, "Deactivated successfully.") || s == "Reloading...":
+		out = humanSystemd(s)
+	case strings.Contains(s, "authentication failure") || strings.Contains(s, "successful auth") ||
+		strings.Contains(s, "Password auth succeeded") || strings.Contains(s, "session opened for user") ||
+		strings.Contains(s, "session closed for user") || strings.Contains(s, "accepted login") ||
+		strings.Contains(s, "Connection closed by") || strings.Contains(s, "Child connection from"):
+		out = humanAuth(s)
+	case strings.HasPrefix(s, "Interface '") || strings.HasPrefix(s, "Network device '") ||
+		strings.HasPrefix(s, "Reloading firewall"):
+		out = humanIfFirewall(s)
+	case strings.Contains(s, "DDNS provider failed") || strings.Contains(s, "Updating IP at DDNS"):
+		out = humanDDNS(s)
+	case strings.Contains(s, "auth key pair too old") || strings.Contains(s, "rotating"):
+		out = "认证密钥老化，正在轮换"
+	case strings.HasPrefix(s, "worker ") && (strings.HasSuffix(s, "finished") || strings.HasSuffix(s, "started") || s == "worker exit"):
+		out = humanWorker(s)
+	}
+	if out != "" {
+		e.Msg = out
+	}
+}
+
+// BuiltinHumanRule 内置对照表条目（只读展示用）。
+type BuiltinHumanRule struct {
+	Group   string `json:"group"`
+	Pattern string `json:"pattern"`
+	Output  string `json:"output"`
+}
+
+func builtinHumanRules() []BuiltinHumanRule {
+	return []BuiltinHumanRule{
+		{"定时任务", "pam_unix(cron:session): session opened/closed for user ...", "定时任务会话创建/结束（root）"},
+		{"定时任务", "(root) CMD (/usr/local/bin/disk-idle-sleep.sh)", "执行定时任务：硬盘空闲休眠检查"},
+		{"定时任务", "(root) CMD (... run-parts ...)", "执行定时任务：每小时/每日任务"},
+		{"DHCP", "DHCPACK(br-lan) <IP> <MAC> <设备名>", "确认地址给 <设备名>：<IP>（br-lan）"},
+		{"DHCP", "DHCPREQUEST(br-lan) <IP> <MAC>", "设备请求地址：<IP>（br-lan）"},
+		{"DHCP", "DHCPOFFER/DISCOVER/NAK/RELEASE", "保留地址 / 发现设备 / 拒绝 / 释放"},
+		{"网络", "Network device '<设备>' link is up/down", "网络设备已连接/断开：<设备>"},
+		{"网络", "Interface '<接口>' is now up", "网络接口已连接：<接口>"},
+		{"网络", "vmbr0: port 1(nic1) entered forwarding/blocking/disabled state", "网桥 <桥> 端口 <N>(<口>) 进入转发/阻塞/禁用"},
+		{"网络", "r8169 ... Link is Up - 1Gbps/Full", "网口已连接：<接口>"},
+		{"网络", "Reloading firewall due to ifup of wan (pppoe-wan)", "防火墙已重载（wan 网络变化）"},
+		{"登录认证", "<root@pam> successful auth for user 'root@pam'", "登录验证成功（root@pam）"},
+		{"登录认证", "authentication failure; rhost=<IP> user=<用户>", "登录验证失败：<用户> 从 <IP>"},
+		{"登录认证", "Password auth succeeded for 'root' from <IP>:<端口>", "SSH 登录成功：root 从 <IP>:<端口>"},
+		{"登录认证", "luci: accepted login on / for root from <IP>", "管理页面登录：root 从 <IP>"},
+		{"登录认证", "pam_unix(sshd:session): session opened/closed", "会话建立/结束：<用户>"},
+		{"登录认证", "Connection closed by <IP> port <N>", "SSH 连接断开：<IP>"},
+		{"系统服务", "Stopped/Started <服务> - 说明", "已停止/启动服务：<服务>"},
+		{"系统服务", "<服务>: Deactivated successfully.", "服务已停止：<服务>"},
+		{"系统服务", "Reloading... / Removed slice / Consumed ... CPU time", "配置重载 / 会话组移除 / 资源回收"},
+		{"系统服务", "worker 12345 finished / started / worker exit", "Web 服务进程已结束/启动/退出"},
+		{"系统服务", "auth key pair too old, rotating..", "认证密钥老化，正在轮换"},
+		{"硬盘", "SMART ... Temperature_Celsius changed from 96 to 95", "硬盘温度变化：96°C → 95°C"},
+		{"硬盘", "is in STANDBY mode, suspending checks", "硬盘进入待机，暂停 SMART 检查"},
+		{"硬盘", "back in ACTIVE or IDLE mode", "硬盘恢复活动，继续 SMART 检查"},
+		{"动态域名", "oray: Updating IP at DDNS provider failed", "动态域名更新失败：oray（重试）"},
+	}
+}
