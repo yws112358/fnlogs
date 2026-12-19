@@ -1,14 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
-	"net/http"
 	"net/smtp"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -20,8 +18,9 @@ func compileRegex(p string) (*regexp.Regexp, error) {
 	return regexp.Compile(p)
 }
 
-// Rule 是一条告警规则：在 window_sec 秒内，满足 设备/级别/关键词 的条数达到
-// threshold 就触发一次通知，cooldown 秒内不重复打扰。
+// Rule 是一条告警规则：命中关键词（可选设备/级别过滤）即推送。
+// 同一关键词在 window_sec 内的多次命中合并成一条；冷却期内不重复打扰。
+// 发送频率另由全局最小间隔控制，避免触发推送平台限流。
 type Rule struct {
 	ID        int64  `json:"id"`
 	Name      string `json:"name"`
@@ -29,6 +28,7 @@ type Rule struct {
 	Host      string `json:"host"`
 	SevMax    int    `json:"sev_max"`
 	Keyword   string `json:"keyword"`
+	Exclude   string `json:"exclude"`
 	WindowSec int    `json:"window_sec"`
 	Threshold int    `json:"threshold"`
 	Cooldown  int    `json:"cooldown"`
@@ -36,6 +36,7 @@ type Rule struct {
 	Target    string `json:"target"`
 	LastFire  int64  `json:"last_fire"`
 	LastCount int64  `json:"last_count"`
+	LastID    int64  `json:"last_id"`
 	Fired     int64  `json:"fired"`
 }
 
@@ -50,7 +51,7 @@ type Alert struct {
 }
 
 func (s *Store) Rules() ([]Rule, error) {
-	rows, err := s.db.Query(`SELECT id,name,enabled,host,sev_max,keyword,window_sec,threshold,cooldown,channel,target,last_fire,last_count,fired
+	rows, err := s.db.Query(`SELECT id,name,enabled,host,sev_max,keyword,exclude,window_sec,threshold,cooldown,channel,target,last_fire,last_count,last_id,fired
 		FROM rules ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -60,8 +61,8 @@ func (s *Store) Rules() ([]Rule, error) {
 	for rows.Next() {
 		var r Rule
 		var en int
-		if err := rows.Scan(&r.ID, &r.Name, &en, &r.Host, &r.SevMax, &r.Keyword, &r.WindowSec, &r.Threshold,
-			&r.Cooldown, &r.Channel, &r.Target, &r.LastFire, &r.LastCount, &r.Fired); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &en, &r.Host, &r.SevMax, &r.Keyword, &r.Exclude, &r.WindowSec, &r.Threshold,
+			&r.Cooldown, &r.Channel, &r.Target, &r.LastFire, &r.LastCount, &r.LastID, &r.Fired); err != nil {
 			return nil, err
 		}
 		r.Enabled = en != 0
@@ -75,13 +76,13 @@ func (s *Store) SaveRule(r Rule) (int64, error) {
 		r.Name = "未命名规则"
 	}
 	if r.WindowSec <= 0 {
-		r.WindowSec = 300
+		r.WindowSec = 60 // 合并窗口：同一关键词 60 秒内的命中合并成一条
 	}
 	if r.Threshold <= 0 {
 		r.Threshold = 1
 	}
 	if r.Cooldown <= 0 {
-		r.Cooldown = 900
+		r.Cooldown = 300
 	}
 	if r.SevMax < 0 || r.SevMax > 7 {
 		r.SevMax = 3
@@ -94,14 +95,17 @@ func (s *Store) SaveRule(r Rule) (int64, error) {
 		r.Channel = "webhook"
 	}
 	if r.ID > 0 {
-		_, err := s.db.Exec(`UPDATE rules SET name=?,enabled=?,host=?,sev_max=?,keyword=?,window_sec=?,threshold=?,
+		_, err := s.db.Exec(`UPDATE rules SET name=?,enabled=?,host=?,sev_max=?,keyword=?,exclude=?,window_sec=?,threshold=?,
 			cooldown=?,channel=?,target=? WHERE id=?`,
-			r.Name, en, r.Host, r.SevMax, r.Keyword, r.WindowSec, r.Threshold, r.Cooldown, r.Channel, r.Target, r.ID)
+			r.Name, en, r.Host, r.SevMax, r.Keyword, r.Exclude, r.WindowSec, r.Threshold, r.Cooldown, r.Channel, r.Target, r.ID)
 		return r.ID, err
 	}
-	res, err := s.db.Exec(`INSERT INTO rules(name,enabled,host,sev_max,keyword,window_sec,threshold,cooldown,channel,target)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		r.Name, en, r.Host, r.SevMax, r.Keyword, r.WindowSec, r.Threshold, r.Cooldown, r.Channel, r.Target)
+	// 新规则从当前库尾开始，只接之后的新日志，不回溯历史。
+	var maxID int64
+	_ = s.db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM logs`).Scan(&maxID)
+	res, err := s.db.Exec(`INSERT INTO rules(name,enabled,host,sev_max,keyword,exclude,window_sec,threshold,cooldown,channel,target,last_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.Name, en, r.Host, r.SevMax, r.Keyword, r.Exclude, r.WindowSec, r.Threshold, r.Cooldown, r.Channel, r.Target, maxID)
 	if err != nil {
 		return 0, err
 	}
@@ -167,118 +171,222 @@ func (e *AlertEngine) tick() {
 		return
 	}
 	now := time.Now()
+	minInterval := e.notifyMinInterval()
 	for _, r := range rules {
 		if !r.Enabled {
 			continue
 		}
+		// 1) 找这条规则上次游标之后的新命中日志
+		mi, err := e.findMatches(r)
+		if err != nil || mi.count == 0 {
+			continue
+		}
+		// 推进游标，避免这些日志被反复处理
+		if mi.maxID > r.LastID {
+			_, _ = e.store.db.Exec(`UPDATE rules SET last_id=? WHERE id=?`, mi.maxID, r.ID)
+		}
+
+		// 2) 合并：距上次推送在冷却期内 → 累加待发送计数，暂不推送
+		pending := e.pendingCount(r.ID)
 		if r.LastFire > 0 && now.UnixMilli()-r.LastFire < int64(r.Cooldown)*1000 {
+			_, _ = e.store.db.Exec(`INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+				pendingKey(r.ID), strconv.FormatInt(pending+mi.count, 10))
 			continue
 		}
-		count, sample, err := e.count(r, now)
-		if err != nil {
+
+		// 3) 全局最小发送间隔：不够就把这次命中暂存，等下轮再发
+		if gap := now.UnixMilli() - e.globalLastSend(); gap < int64(minInterval)*1000 {
+			_, _ = e.store.db.Exec(`INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+				pendingKey(r.ID), strconv.FormatInt(pending+mi.count, 10))
 			continue
 		}
-		if count < int64(r.Threshold) {
-			continue
+
+		// 4) 推送（带上冷却期内合并的条数）
+		total := pending + mi.count
+		notif := buildAlertNotification(r, total, mi.sample, mi.hosts, now)
+		if mi.isCPU {
+			notif.TopCPU = sampleTopCPU(3)
 		}
-		msg := fmt.Sprintf("规则「%s」在 %d 秒内命中 %d 条（阈值 %d）。最新一条：%s",
-			r.Name, r.WindowSec, count, r.Threshold, truncate(sample, 200))
 		ok := true
-		if err := e.notify(r, count, msg); err != nil {
+		if err := e.notify(r, notif); err != nil {
 			ok = false
-			msg += "\n通知失败：" + err.Error()
+			notif.Note += "\n通知失败：" + err.Error()
 		}
 		_, _ = e.store.db.Exec(`INSERT INTO alerts(rule_id,ts,name,count,message,ok) VALUES(?,?,?,?,?,?)`,
-			r.ID, now.UnixMilli(), r.Name, count, msg, boolInt(ok))
+			r.ID, now.UnixMilli(), r.Name, total, notif.Text(), boolInt(ok))
 		_, _ = e.store.db.Exec(`UPDATE rules SET last_fire=?, last_count=?, fired=fired+1 WHERE id=?`,
-			now.UnixMilli(), count, r.ID)
+			now.UnixMilli(), total, r.ID)
+		e.setGlobalLastSend(now.UnixMilli())
+		_, _ = e.store.db.Exec(`DELETE FROM meta WHERE k=?`, pendingKey(r.ID))
 	}
 }
 
-func (e *AlertEngine) count(r Rule, now time.Time) (int64, string, error) {
-	from := now.Add(-time.Duration(r.WindowSec) * time.Second).UnixMilli()
-	q := `SELECT COUNT(*) FROM logs l WHERE l.ts>=? AND l.severity<=?`
-	args := []any{from, r.SevMax}
+// appendKeywordWhere 把关键词条件追加到查询：多个词是「且」关系，
+// 一条日志必须同时包含所有词才算匹配（>=3 字符走 FTS5，短词走 LIKE）。
+// 例如「ssh 失败」只命中同时含 ssh 和 失败 的日志，用于精确定位某一行为。
+func appendKeywordWhere(q string, args []any, keyword string) (string, []any) {
+	terms := splitTerms(keyword)
+	if len(terms) == 0 {
+		return q, args
+	}
+	ands := make([]string, 0, len(terms))
+	for _, t := range terms {
+		if len([]rune(t)) >= 3 {
+			ands = append(ands, `id IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ?)`)
+			args = append(args, quoteFTS(t))
+		} else {
+			ands = append(ands, `msg LIKE ?`)
+			args = append(args, "%"+t+"%")
+		}
+	}
+	return q + ` AND (` + strings.Join(ands, ` AND `) + `)`, args
+}
+
+// appendExcludeWhere 追加「排除关键词」：排除词按空格分词，
+// 日志一旦包含其中任意一个词就被排除（用来把某类行为从规则里剔除，
+// 例如普通登录规则排除 SSH）。用 NOT LIKE，大小写不敏感，中文同样适用。
+func appendExcludeWhere(q string, args []any, exclude string) (string, []any) {
+	terms := splitTerms(exclude)
+	if len(terms) == 0 {
+		return q, args
+	}
+	for _, t := range terms {
+		q += ` AND msg NOT LIKE ?`
+		args = append(args, "%"+t+"%")
+	}
+	return q, args
+}
+
+// matchInfo 是一次匹配的结果：命中条数、样例日志、最大 id、涉及的来源设备。
+type matchInfo struct {
+	count  int64
+	sample string
+	maxID  int64
+	hosts  []string // 命中的来源设备（去重，按出现顺序）
+	isCPU  bool     // 命中日志里是否含 CPU 使用率告警事件
+}
+
+// findMatches 查规则游标之后的新命中日志：返回条数、最新一条原文、最大日志 id、来源设备。
+func (e *AlertEngine) findMatches(r Rule) (matchInfo, error) {
+	q := `SELECT id,msg,host FROM logs WHERE id>? AND severity<=?`
+	args := []any{r.LastID, r.SevMax}
 	if r.Host != "" {
-		q += ` AND (l.host GLOB ? OR l.ip GLOB ?)`
+		q += ` AND (host GLOB ? OR ip GLOB ?)`
 		args = append(args, r.Host, r.Host)
 	}
 	if r.Keyword != "" {
-		for _, t := range splitTerms(r.Keyword) {
-			if len([]rune(t)) >= 3 {
-				q += ` AND l.id IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ?)`
-				args = append(args, quoteFTS(t))
-			} else {
-				q += ` AND l.msg LIKE ?`
-				args = append(args, "%"+t+"%")
+		q, args = appendKeywordWhere(q, args, r.Keyword)
+	}
+	if r.Exclude != "" {
+		q, args = appendExcludeWhere(q, args, r.Exclude)
+	}
+	q += ` ORDER BY id ASC LIMIT 500`
+	rows, err := e.store.db.Query(q, args...)
+	if err != nil {
+		return matchInfo{}, err
+	}
+	defer rows.Close()
+	var mi matchInfo
+	seen := map[string]bool{}
+	for rows.Next() {
+		var id int64
+		var msg, host string
+		if err := rows.Scan(&id, &msg, &host); err != nil {
+			continue
+		}
+		mi.count++
+		mi.maxID = id
+		mi.sample = msg
+		if strings.Contains(msg, "CPU 使用率告警") {
+			mi.isCPU = true
+		}
+		if host != "" && !seen[host] {
+			seen[host] = true
+			mi.hosts = append(mi.hosts, host)
+		}
+	}
+	return mi, rows.Err()
+}
+
+func (e *AlertEngine) pendingCount(ruleID int64) int64 {
+	var v string
+	if err := e.store.db.QueryRow(`SELECT v FROM meta WHERE k=?`, pendingKey(ruleID)).Scan(&v); err != nil {
+		return 0
+	}
+	n, _ := strconv.ParseInt(v, 10, 64)
+	return n
+}
+
+func pendingKey(ruleID int64) string { return fmt.Sprintf("alert_pending_%d", ruleID) }
+
+func (e *AlertEngine) globalLastSend() int64 {
+	var v string
+	if err := e.store.db.QueryRow(`SELECT v FROM meta WHERE k='notify_last_send'`).Scan(&v); err != nil {
+		return 0
+	}
+	n, _ := strconv.ParseInt(v, 10, 64)
+	return n
+}
+
+func (e *AlertEngine) setGlobalLastSend(ms int64) {
+	_, _ = e.store.db.Exec(`INSERT INTO meta(k,v) VALUES('notify_last_send',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		strconv.FormatInt(ms, 10))
+}
+
+// notifyMinInterval 全局最小发送间隔（秒），来自设置页，默认 5 秒。
+func (e *AlertEngine) notifyMinInterval() int64 {
+	v := getCfg().NotifyMinInterval
+	if v <= 0 {
+		return 5
+	}
+	return int64(v)
+}
+
+// countInWindow 统计规则匹配条件在最近 window 秒内的命中数，供「测试规则」用。
+func (e *AlertEngine) countInWindow(r Rule) (matchInfo, error) {
+	from := time.Now().Add(-time.Duration(r.WindowSec) * time.Second).UnixMilli()
+	q := `SELECT id,msg,host FROM logs WHERE ts>=? AND severity<=?`
+	args := []any{from, r.SevMax}
+	if r.Host != "" {
+		q += ` AND (host GLOB ? OR ip GLOB ?)`
+		args = append(args, r.Host, r.Host)
+	}
+	if r.Keyword != "" {
+		q, args = appendKeywordWhere(q, args, r.Keyword)
+	}
+	if r.Exclude != "" {
+		q, args = appendExcludeWhere(q, args, r.Exclude)
+	}
+	q += ` ORDER BY id DESC LIMIT 500`
+	rows, err := e.store.db.Query(q, args...)
+	if err != nil {
+		return matchInfo{}, err
+	}
+	defer rows.Close()
+	var mi matchInfo
+	seen := map[string]bool{}
+	for rows.Next() {
+		var id int64
+		var msg, host string
+		if err := rows.Scan(&id, &msg, &host); err == nil {
+			mi.count++
+			if mi.sample == "" {
+				mi.sample = msg
+			}
+			if strings.Contains(msg, "CPU 使用率告警") {
+				mi.isCPU = true
+			}
+			if host != "" && !seen[host] {
+				seen[host] = true
+				mi.hosts = append(mi.hosts, host)
 			}
 		}
 	}
-	var n int64
-	if err := e.store.db.QueryRow(q, args...).Scan(&n); err != nil {
-		return 0, "", err
-	}
-	var sample string
-	if n > 0 {
-		sq := strings.Replace(q, "SELECT COUNT(*)", "SELECT l.msg", 1)
-		sq += ` ORDER BY l.ts DESC LIMIT 1`
-		_ = e.store.db.QueryRow(sq, args...).Scan(&sample)
-	}
-	return n, sample, nil
+	return mi, rows.Err()
 }
 
-func (e *AlertEngine) notify(r Rule, count int64, msg string) error {
-	cfg := getCfg()
-	title := "飞牛日志中心 · " + r.Name
-	switch r.Channel {
-	case "email":
-		return sendMail(cfg, r.Target, title, msg)
-	case "wecom":
-		return postJSON(r.Target, map[string]any{
-			"msgtype": "text",
-			"text":    map[string]string{"content": title + "\n" + msg},
-		})
-	case "dingtalk":
-		return postJSON(r.Target, map[string]any{
-			"msgtype": "text",
-			"text":    map[string]string{"content": title + "\n" + msg},
-		})
-	case "feishu":
-		return postJSON(r.Target, map[string]any{
-			"msg_type": "text",
-			"content":  map[string]string{"text": title + "\n" + msg},
-		})
-	default: // webhook
-		return postJSON(r.Target, map[string]any{
-			"app":     "fnlogs",
-			"rule":    r.Name,
-			"host":    r.Host,
-			"count":   count,
-			"window":  r.WindowSec,
-			"ts":      time.Now().UnixMilli(),
-			"message": msg,
-		})
-	}
-}
-
-func postJSON(url string, payload any) error {
-	if url == "" {
-		return fmt.Errorf("通知地址为空")
-	}
-	b, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	client := &http.Client{Timeout: 8 * time.Second}
-	resp, err := client.Post(url, "application/json", bytes.NewReader(b))
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return nil
+func (e *AlertEngine) notify(r Rule, notif Notification) error {
+	return sendNotification(getCfg(), r.Channel, r.Target, notif)
 }
 
 func sendMail(cfg Config, to, subject, body string) error {

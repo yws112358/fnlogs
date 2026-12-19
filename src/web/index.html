@@ -267,6 +267,10 @@
               <label class="fld"><span>SMTP 密码</span><input type="password" id="cfSMTPPass" autocomplete="off"></label>
             </div>
             <label class="fld"><span>发件人（留空用账号）</span><input type="text" id="cfSMTPFrom" placeholder="fnlogs@example.com"></label>
+            <div style="border-top:1px solid var(--line);padding-top:10px">
+              <label class="fld"><span>告警发送最小间隔（秒）</span><input type="number" id="cfNotifyGap" min="0" placeholder="5"></label>
+              <p class="hint-tip">所有告警共用的发送频率上限，防止短时间连续推送被平台限流（PushPlus 免费版建议 ≥ 5）。</p>
+            </div>
           </div>
         </div>
 

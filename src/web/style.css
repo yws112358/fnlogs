@@ -310,8 +310,8 @@ pre.code .cp {
 .hm-table td.mono { font-family: var(--mono); color: var(--dim); word-break: break-all; }
 .hm-group { color: var(--accent); font-size: 11px; font-weight: 600; }
 .hm-scroll { max-height: 46vh; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
-.hm-rule { display: grid; grid-template-columns: 28px 110px 1fr 1fr 30px; gap: 6px; align-items: center; margin-bottom: 6px; }
-.hm-rule input[type=text] { width: 100%; box-sizing: border-box; }
+.hm-rule { display: grid; grid-template-columns: 24px 84px 100px 1fr 1fr 30px; gap: 6px; align-items: center; margin-bottom: 6px; }
+.hm-rule input[type=text], .hm-rule select { width: 100%; box-sizing: border-box; }
 .hm-test { display: grid; grid-template-columns: 120px 1fr auto; gap: 8px; margin-top: 10px; }
 .hm-out { margin-top: 8px; padding: 9px 11px; border-radius: 8px; background: var(--card-2); font-size: 12.5px; line-height: 1.6; }
 .hm-out b { color: var(--accent); }

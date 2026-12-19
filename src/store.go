@@ -199,6 +199,7 @@ func (s *Store) migrate() error {
 			host       TEXT NOT NULL DEFAULT '',
 			sev_max    INTEGER NOT NULL DEFAULT 3,
 			keyword    TEXT NOT NULL DEFAULT '',
+			exclude    TEXT NOT NULL DEFAULT '',
 			window_sec INTEGER NOT NULL DEFAULT 300,
 			threshold  INTEGER NOT NULL DEFAULT 1,
 			cooldown   INTEGER NOT NULL DEFAULT 900,
@@ -236,7 +237,34 @@ func (s *Store) migrate() error {
 	if err := s.ensureColumn("devices", "mac", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := s.ensureColumn("rules", "last_id", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("rules", "exclude", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	// 从旧的「阈值窗口」模式升级到「命中即发」：老规则游标初始化到库尾，
+	// 避免首次启动把历史日志全当新命中推送。
+	if err := s.initRuleCursors(); err != nil {
+		return err
+	}
 	return s.repairDevicesOnce()
+}
+
+// initRuleCursors 一次性把旧规则的游标初始化到库尾（模式升级用），
+// 只跑一次，之后新建的规则 last_id=0 表示从库头开始（其实应只接新日志）。
+func (s *Store) initRuleCursors() error {
+	var done string
+	if err := s.db.QueryRow(`SELECT v FROM meta WHERE k='rules_cursor_v2'`).Scan(&done); err == nil {
+		return nil
+	}
+	var maxID int64
+	_ = s.db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM logs`).Scan(&maxID)
+	if _, err := s.db.Exec(`UPDATE rules SET last_id=? WHERE last_id=0`, maxID); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`INSERT INTO meta(k,v) VALUES('rules_cursor_v2','1') ON CONFLICT(k) DO UPDATE SET v=excluded.v`)
+	return err
 }
 
 // ensureColumn 给老库补列（SQLite 没有 ADD COLUMN IF NOT EXISTS）

@@ -45,6 +45,8 @@ func humanizeSyslog(e *Entry) {
 		strings.HasSuffix(s, "Deactivated successfully.") || s == "Reloading...":
 		out = humanSystemd(s)
 	case strings.Contains(s, "authentication failure") || strings.Contains(s, "successful auth") ||
+		strings.Contains(s, "Failed password") || strings.Contains(s, "Invalid user") ||
+		strings.Contains(s, "invalid user") || strings.Contains(s, "failed to authenticate") ||
 		strings.Contains(s, "Password auth succeeded") || strings.Contains(s, "session opened for user") ||
 		strings.Contains(s, "session closed for user") || strings.Contains(s, "accepted login") ||
 		strings.Contains(s, "Connection closed by") || strings.Contains(s, "Child connection from"):
@@ -225,6 +227,21 @@ func humanWorker(s string) string {
 var reWorkerNum = regexp.MustCompile(`^worker\s+(\S+)`)
 
 func humanAuth(s string) string {
+	if strings.Contains(s, "Failed password") || strings.Contains(s, "Invalid user") ||
+		strings.Contains(s, "invalid user") || strings.Contains(s, "failed to authenticate") {
+		if m := reSSHFailed.FindStringSubmatch(s); len(m) > 1 {
+			user := m[1]
+			if strings.Contains(strings.ToLower(user), "invalid user ") {
+				user = strings.TrimSpace(strings.TrimPrefix(strings.ToLower(user), "invalid user "))
+			}
+			where := ""
+			if len(m) > 2 && m[2] != "" {
+				where = " 从 " + m[2]
+			}
+			return "SSH 登录失败：用户 " + user + where
+		}
+		return "SSH 登录失败"
+	}
 	if strings.Contains(s, "authentication failure") {
 		if m := reAuthFail.FindStringSubmatch(s); len(m) > 2 {
 			return fmt.Sprintf("登录验证失败：%s 从 %s", m[2], m[1])
@@ -268,6 +285,7 @@ func humanAuth(s string) string {
 }
 
 var reAuthFail = regexp.MustCompile(`rhost=(?:::ffff:)?(\S+)\s+user=(\S+)`)
+var reSSHFailed = regexp.MustCompile(`Failed password for (?:invalid user )?(\S+)(?:\s+from\s+(\S+))?`)
 var reDropbearAuth = regexp.MustCompile(`Password auth succeeded for '([^']+)' from (\S+)`)
 var reUhttpd = regexp.MustCompile(`accepted login on \S+ for (\S+) from (\S+)`)
 var reSessionOpen = regexp.MustCompile(`session opened for user (\S+)`)
@@ -309,12 +327,28 @@ var reDDNS = regexp.MustCompile(`^(\S+):\s+Updating IP at DDNS provider failed`)
 // ---- 自定义语义转写规则 ----
 
 // applyHumanRules 依次尝试启用的自定义规则，命中第一条即返回替换结果。
+// 简单模式（contains）：Pattern 按空格分词，日志同时包含所有词即命中，输出 Replace 纯文本；
+// 正则模式（regex）：Pattern 是正则，Replace 支持 $1/$2 捕获组。
 func applyHumanRules(app, msg string, rules []HumanRule) (string, bool) {
 	for _, r := range rules {
 		if !r.Enabled || r.Pattern == "" {
 			continue
 		}
 		if r.App != "" && !strings.EqualFold(strings.TrimSpace(r.App), app) {
+			continue
+		}
+		if r.Mode != "regex" {
+			// 简单模式：空格分词，全部命中（忽略大小写）→ 用替换文本整体显示
+			all := true
+			for _, t := range splitTerms(r.Pattern) {
+				if !strings.Contains(strings.ToLower(msg), strings.ToLower(t)) {
+					all = false
+					break
+				}
+			}
+			if all {
+				return r.Replace, true
+			}
 			continue
 		}
 		re, err := regexp.Compile(r.Pattern)
@@ -373,6 +407,8 @@ func humanizeSyslogForTest(e *Entry) {
 		strings.HasSuffix(s, "Deactivated successfully.") || s == "Reloading...":
 		out = humanSystemd(s)
 	case strings.Contains(s, "authentication failure") || strings.Contains(s, "successful auth") ||
+		strings.Contains(s, "Failed password") || strings.Contains(s, "Invalid user") ||
+		strings.Contains(s, "invalid user") || strings.Contains(s, "failed to authenticate") ||
 		strings.Contains(s, "Password auth succeeded") || strings.Contains(s, "session opened for user") ||
 		strings.Contains(s, "session closed for user") || strings.Contains(s, "accepted login") ||
 		strings.Contains(s, "Connection closed by") || strings.Contains(s, "Child connection from"):
@@ -414,6 +450,8 @@ func builtinHumanRules() []BuiltinHumanRule {
 		{"网络", "Reloading firewall due to ifup of wan (pppoe-wan)", "防火墙已重载（wan 网络变化）"},
 		{"登录认证", "<root@pam> successful auth for user 'root@pam'", "登录验证成功（root@pam）"},
 		{"登录认证", "authentication failure; rhost=<IP> user=<用户>", "登录验证失败：<用户> 从 <IP>"},
+		{"登录认证", "Failed password for invalid user <用户> from <IP> port <N> ssh2", "SSH 登录失败：用户 <用户> 从 <IP>"},
+		{"登录认证", "Failed password for root from <IP> port <N> ssh2", "SSH 登录失败：用户 root 从 <IP>"},
 		{"登录认证", "Password auth succeeded for 'root' from <IP>:<端口>", "SSH 登录成功：root 从 <IP>:<端口>"},
 		{"登录认证", "luci: accepted login on / for root from <IP>", "管理页面登录：root 从 <IP>"},
 		{"登录认证", "pam_unix(sshd:session): session opened/closed", "会话建立/结束：<用户>"},

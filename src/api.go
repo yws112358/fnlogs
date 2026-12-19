@@ -692,17 +692,22 @@ func (a *App) handleRuleTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	eng := &AlertEngine{store: a.store}
-	n, sample, err := eng.count(rule, time.Now())
+	mi, err := eng.countInWindow(rule)
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
 	}
-	msg := fmt.Sprintf("最近 %d 秒内命中 %d 条", rule.WindowSec, n)
-	if err := eng.notify(rule, n, msg+"\n样例："+truncate(sample, 200)); err != nil {
-		writeJSON(w, map[string]any{"ok": false, "count": n, "error": err.Error(), "sample": sample})
+	now := time.Now()
+	notif := buildAlertNotification(rule, mi.count, mi.sample, mi.hosts, now)
+	if mi.isCPU {
+		notif.TopCPU = sampleTopCPU(3)
+	}
+	notif.Note = fmt.Sprintf("这是一条测试通知：最近 %d 秒内命中 %d 条。", rule.WindowSec, mi.count)
+	if err := eng.notify(rule, notif); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "count": mi.count, "error": err.Error(), "sample": mi.sample})
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "count": n, "sample": sample})
+	writeJSON(w, map[string]any{"ok": true, "count": mi.count, "sample": mi.sample})
 }
 
 func (a *App) handleAlerts(w http.ResponseWriter, r *http.Request) {

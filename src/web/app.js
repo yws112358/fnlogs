@@ -461,7 +461,7 @@ async function loadRules() {
     const r = await api('rules');
     const rules = r.rules || [];
     if (!rules.length) {
-      $('#ruleList').innerHTML = `<div class="card"><div class="empty"><b>还没有告警规则</b>例如：某台设备 5 分钟内出现 3 条错误就推送</div></div>`;
+      $('#ruleList').innerHTML = `<div class="card"><div class="empty"><b>还没有告警规则</b>例如：关键词“auth failure”一出现就推送，60 秒内相同命中合并成一条</div></div>`;
     } else {
       $('#ruleList').innerHTML = rules.map(x => `
         <div class="card">
@@ -471,8 +471,9 @@ async function loadRules() {
           </div>
           <div class="hint-tip" style="margin-bottom:10px">
             设备 <code>${esc(x.host || '全部')}</code> · 级别 ≤ <code>${SEV[x.sev_max] || x.sev_max}</code>
-            ${x.keyword ? ` · 关键词 <code>${esc(x.keyword)}</code>` : ''}<br>
-            ${x.window_sec} 秒内 ≥ ${x.threshold} 条触发 · 冷却 ${Math.round(x.cooldown / 60)} 分钟 · 通道 ${esc(x.channel)}
+            ${x.keyword ? ` · 关键词 <code>${esc(x.keyword)}</code>` : ''}
+            ${x.exclude ? ` · 排除 <code>${esc(x.exclude)}</code>` : ''}<br>
+            ${x.window_sec} 秒内相同命中合并为一条 · 冷却 ${Math.round(x.cooldown / 60)} 分钟 · 通道 ${esc(x.channel)}
             ${x.last_fire ? `<br>上次触发 ${fmtRel(x.last_fire)}（命中 ${x.last_count} 条）` : ''}
           </div>
           <div style="display:flex;gap:8px">
@@ -505,12 +506,12 @@ async function loadRules() {
 }
 
 function openRuleModal(rule) {
-  const r = rule || { name: '', enabled: true, host: '', sev_max: 3, keyword: '', window_sec: 300, threshold: 3, cooldown: 900, channel: 'webhook', target: '' };
+  const r = rule || { name: '', enabled: true, host: '', sev_max: 3, keyword: '', exclude: '', window_sec: 60, threshold: 1, cooldown: 300, channel: 'pushplus', target: '', last_id: 0 };
   const hostOpts = ['<option value="">全部设备</option>']
     .concat(state.devices.map(d => `<option value="${esc(d.host)}">${esc(d.alias || d.host)}</option>`)).join('');
   $('#modal').innerHTML = `
     <h3>${rule ? '编辑规则' : '新建告警规则'}</h3>
-    <div class="sub">设备字段支持通配符，例如 <code>router-*</code></div>
+    <div class="sub">命中关键词即推送；相同命中在合并窗口内只发一条。填排除词可把某类日志剔除（如普通登录规则排除 <code>SSH</code>，即可与 SSH 登录告警区分开）。设备支持通配符 <code>router-*</code></div>
     <div class="form-rows">
       <label class="fld"><span>规则名称</span><input type="text" id="rmName" value="${esc(r.name)}" placeholder="例如：核心路由大量错误"></label>
       <div class="row2">
@@ -522,21 +523,21 @@ function openRuleModal(rule) {
           <select id="rmSev">${SEV.map((n, i) => `<option value="${i}" ${i === r.sev_max ? 'selected' : ''}>${n} 及更严重</option>`).join('')}</select>
         </label>
       </div>
-      <label class="fld"><span>关键词（可留空，支持空格分词）</span><input type="text" id="rmKw" value="${esc(r.keyword)}" placeholder="error OOM"></label>
+      <label class="fld"><span>关键词（可留空，空格分隔="且"，一条日志需同时包含所有词）</span><input type="text" id="rmKw" value="${esc(r.keyword)}" placeholder="ssh 失败"></label>
+      <label class="fld"><span>排除词（可留空，含任意一个词就不推送）</span><input type="text" id="rmEx" value="${esc(r.exclude || '')}" placeholder="例如：排除 SSH，普通登录规则填 SSH"></label>
       <div class="row2">
-        <label class="fld"><span>统计窗口（秒）</span><input type="number" id="rmWin" value="${r.window_sec}" min="30"></label>
-        <label class="fld"><span>触发阈值（条）</span><input type="number" id="rmTh" value="${r.threshold}" min="1"></label>
+        <label class="fld"><span>合并窗口（秒）</span><input type="number" id="rmWin" value="${r.window_sec}" min="10" placeholder="60"></label>
+        <label class="fld"><span>重复提醒冷却（分钟）</span><input type="number" id="rmCool" value="${Math.round(r.cooldown / 60)}" min="1"></label>
       </div>
       <div class="row2">
-        <label class="fld"><span>冷却（分钟）</span><input type="number" id="rmCool" value="${Math.round(r.cooldown / 60)}" min="1"></label>
         <label class="fld"><span>通知通道</span>
           <select id="rmCh">
-            ${[['webhook', '通用 Webhook'], ['wecom', '企业微信机器人'], ['dingtalk', '钉钉机器人'], ['feishu', '飞书机器人'], ['email', '邮件']]
+            ${[['pushplus', 'PushPlus'], ['bark', 'Bark'], ['wecom', '企业微信机器人'], ['dingtalk', '钉钉机器人'], ['feishu', '飞书机器人'], ['email', '邮件'], ['webhook', '通用 Webhook']]
       .map(([v, n]) => `<option value="${v}" ${v === r.channel ? 'selected' : ''}>${n}</option>`).join('')}
           </select>
         </label>
       </div>
-      <label class="fld"><span>通知目标（Webhook 地址 / 邮箱）</span><input type="text" id="rmTarget" value="${esc(r.target)}" placeholder="https://... 或 admin@example.com"></label>
+      <label class="fld"><span id="rmTargetLabel">通知目标</span><input type="text" id="rmTarget" value="${esc(r.target)}" placeholder=""></label>
       <label class="check"><input type="checkbox" id="rmOn" ${r.enabled ? 'checked' : ''}>启用这条规则</label>
     </div>
     <div class="actions">
@@ -545,6 +546,22 @@ function openRuleModal(rule) {
     </div>`;
   $('#mask').classList.add('show');
   $('#rmCancel').onclick = closeModal;
+  const TARGET_HINT = {
+    pushplus: ['PushPlus token', '填 token；也支持 {"token":"xxx","template":"html"}'],
+    bark: ['Bark 地址', 'https://api.day.app/你的key'],
+    wecom: ['企业微信机器人', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...'],
+    dingtalk: ['钉钉机器人', 'https://oapi.dingtalk.com/robot/send?access_token=...'],
+    feishu: ['飞书机器人', 'https://open.feishu.cn/open-apis/bot/v2/hook/...'],
+    email: ['收件邮箱', 'admin@example.com'],
+    webhook: ['Webhook 地址', 'https://...（收到 title/text/fields JSON）'],
+  };
+  const syncTarget = () => {
+    const h = TARGET_HINT[$('#rmCh').value] || TARGET_HINT.webhook;
+    $('#rmTargetLabel').textContent = h[0];
+    $('#rmTarget').placeholder = h[1];
+  };
+  syncTarget();
+  $('#rmCh').onchange = syncTarget;
   $('#rmSave').onclick = async () => {
     const payload = {
       id: r.id || 0,
@@ -553,11 +570,13 @@ function openRuleModal(rule) {
       host: $('#rmHost').value.trim(),
       sev_max: Number($('#rmSev').value),
       keyword: $('#rmKw').value.trim(),
-      window_sec: Number($('#rmWin').value) || 300,
-      threshold: Number($('#rmTh').value) || 1,
-      cooldown: (Number($('#rmCool').value) || 15) * 60,
+      exclude: $('#rmEx').value.trim(),
+      window_sec: Number($('#rmWin').value) || 60,
+      threshold: 1,
+      cooldown: (Number($('#rmCool').value) || 5) * 60,
       channel: $('#rmCh').value,
       target: $('#rmTarget').value.trim(),
+      last_id: r.last_id || 0,
     };
     try {
       await api('rules', payload);
@@ -612,6 +631,7 @@ async function loadConfig() {
     $('#cfSMTPUser').value = c.smtp_user || '';
     $('#cfSMTPPass').value = c.smtp_pass || '';
     $('#cfSMTPFrom').value = c.smtp_from || '';
+    $('#cfNotifyGap').value = c.notify_min_interval ?? 5;
 
     const st = r.status || {};
     const running = Object.entries(st).filter(([, v]) => String(v).startsWith('监听中')).map(([k]) => k.replace('/', ' '));
@@ -708,6 +728,7 @@ async function saveConfig() {
     smtp_user: $('#cfSMTPUser').value.trim(),
     smtp_pass: $('#cfSMTPPass').value,
     smtp_from: $('#cfSMTPFrom').value.trim(),
+    notify_min_interval: Number($('#cfNotifyGap').value) || 5,
   });
   try {
     const r = await api('config', c);
@@ -824,7 +845,8 @@ async function openHumanTable() {
       </div>
       <div data-pane="custom">
         <div class="hint-tip" style="margin-bottom:8px">
-          每行一条：适用程序留空表示所有程序；匹配正则用 Go 正则语法，替换为支持 <b>$1</b> 捕获组。例：程序 <b>CRON</b>，匹配 <b>session opened for user (\\w+)</b>，替换为 <b>定时任务会话创建：$1</b>
+          简单模式（推荐）：<b>包含词</b>填日志里必须同时出现的几个词（空格分隔），<b>显示为</b>填要显示的中文，不用写正则。例：包含词 <b>Failed password</b>，显示为 <b>SSH 登录失败</b>。<br>
+          需要提取 IP/用户等细节时再切到<b>正则模式</b>（支持 <b>$1</b> 捕获组）。适用程序留空表示所有程序。
         </div>
         <div class="hm-scroll" style="max-height:34vh">
           <div id="hmRules"></div>
@@ -845,14 +867,22 @@ async function openHumanTable() {
     </div>`;
   document.body.appendChild(wrap);
 
-  const ruleRow = (r, i) => `
+  const ruleRow = (r, i) => {
+    const mode = r.mode === 'regex' ? 'regex' : 'contains';
+    const regex = mode === 'regex';
+    return `
     <div class="hm-rule" data-i="${i}">
       <input type="checkbox" data-k="enabled" title="启用" ${r.enabled ? 'checked' : ''}>
+      <select data-k="mode" title="匹配方式">
+        <option value="contains" ${!regex ? 'selected' : ''}>包含文字</option>
+        <option value="regex" ${regex ? 'selected' : ''}>正则</option>
+      </select>
       <input type="text" data-k="app" value="${esc(r.app || '')}" placeholder="程序(可空)">
-      <input type="text" data-k="pattern" value="${esc(r.pattern || '')}" placeholder="匹配正则">
-      <input type="text" data-k="replace" value="${esc(r.replace || '')}" placeholder="替换为">
+      <input type="text" data-k="pattern" value="${esc(r.pattern || '')}" placeholder="${regex ? '匹配正则' : '日志包含这些词(空格分隔)'}">
+      <input type="text" data-k="replace" value="${esc(r.replace || '')}" placeholder="显示为">
       <button class="btn ghost sm" data-del="${i}" title="删除">×</button>
     </div>`;
+  };
   const renderRules = () => {
     $('#hmRules', wrap).innerHTML = rules.length
       ? rules.map(ruleRow).join('')
@@ -866,7 +896,7 @@ async function openHumanTable() {
       out.push({
         id: rules[i]?.id || '',
         enabled: row.querySelector('[data-k="enabled"]').checked,
-        app: v('app').trim(), pattern: v('pattern'), replace: v('replace'),
+        app: v('app').trim(), mode: v('mode') || 'contains', pattern: v('pattern'), replace: v('replace'),
       });
     });
     return out;
@@ -885,7 +915,7 @@ async function openHumanTable() {
   // 增删规则
   $('#hmAdd', wrap).onclick = () => {
     rules = collectRules();
-    rules.push({ id: 'r' + Date.now(), enabled: true, app: '', pattern: '', replace: '' });
+    rules.push({ id: 'r' + Date.now(), enabled: true, app: '', mode: 'contains', pattern: '', replace: '' });
     renderRules();
   };
   $('#hmRules', wrap).onclick = e => {
@@ -893,6 +923,13 @@ async function openHumanTable() {
     rules = collectRules();
     rules.splice(Number(del.dataset.del), 1);
     renderRules();
+  };
+  // 切换匹配方式时更新 pattern 占位提示
+  $('#hmRules', wrap).onchange = e => {
+    const sel = e.target.closest('select[data-k="mode"]'); if (!sel) return;
+    const regex = sel.value === 'regex';
+    const pat = sel.closest('.hm-rule').querySelector('[data-k="pattern"]');
+    if (pat) pat.placeholder = regex ? '匹配正则' : '日志包含这些词(空格分隔)';
   };
   // 实时测试
   $('#hmTestBtn', wrap).onclick = async () => {

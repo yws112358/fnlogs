@@ -34,6 +34,9 @@ type Config struct {
 	Humanize   bool        `json:"humanize"`
 	HumanRules []HumanRule `json:"human_rules"`
 
+	// 告警发送：全局最小间隔（秒），防止连续推送触发平台限流
+	NotifyMinInterval int `json:"notify_min_interval"`
+
 	// 保留策略
 	RetentionDays int `json:"retention_days"`
 	MaxDBMB       int `json:"max_db_mb"`
@@ -56,10 +59,13 @@ type Config struct {
 }
 
 // HumanRule 一条自定义语义转写规则。
-// Pattern 是正则，Replacement 支持 $1/$2 捕获组；App 为空表示匹配所有程序。
+// Mode="contains"（默认/简单）：Pattern 按空格分词，日志同时包含所有词即命中，Replace 为纯文本；
+// Mode="regex"（高级）：Pattern 是正则，Replace 支持 $1/$2 捕获组。
+// App 为空表示匹配所有程序。
 type HumanRule struct {
 	ID      string `json:"id"`
 	App     string `json:"app"`
+	Mode    string `json:"mode"`
 	Pattern string `json:"pattern"`
 	Replace string `json:"replace"`
 	Enabled bool   `json:"enabled"`
@@ -76,24 +82,25 @@ var (
 
 func defaultCfg() Config {
 	return Config{
-		SyslogUDP:      true,
-		SyslogTCP:      true,
-		SyslogPort:     514,
-		ExtraPorts:     []int{5514},
-		HTTPIngest:     true,
-		IngestToken:    newToken(),
-		AnonIngest:     false,
-		TailPaths:      []string{},
-		TailSyslogFmt:  true,
-		FnosLocalLog:   false,
-		Humanize:       true,
-		HumanRules:     []HumanRule{},
-		RetentionDays:  30,
-		MaxDBMB:        8192,
-		ReverseDNS:     false,
-		AutoMerge:      true,
-		MergeWindowMin: 15,
-		Theme:          "auto",
+		SyslogUDP:         true,
+		SyslogTCP:         true,
+		SyslogPort:        514,
+		ExtraPorts:        []int{5514},
+		HTTPIngest:        true,
+		IngestToken:       newToken(),
+		AnonIngest:        false,
+		TailPaths:         []string{},
+		TailSyslogFmt:     true,
+		FnosLocalLog:      false,
+		Humanize:          true,
+		HumanRules:        []HumanRule{},
+		NotifyMinInterval: 5,
+		RetentionDays:     30,
+		MaxDBMB:           8192,
+		ReverseDNS:        false,
+		AutoMerge:         true,
+		MergeWindowMin:    15,
+		Theme:             "auto",
 	}
 }
 
@@ -151,6 +158,9 @@ func loadCfg() {
 	if cfg.HumanRules == nil {
 		cfg.HumanRules = []HumanRule{}
 	}
+	if cfg.NotifyMinInterval <= 0 {
+		cfg.NotifyMinInterval = 5
+	}
 	cfgMu.Lock()
 	curCfg = cfg
 	cfgMu.Unlock()
@@ -172,6 +182,9 @@ func setCfg(c Config) error {
 	}
 	if c.MaxDBMB <= 0 {
 		c.MaxDBMB = 8192
+	}
+	if c.NotifyMinInterval <= 0 {
+		c.NotifyMinInterval = 5
 	}
 	if c.IngestToken == "" {
 		c.IngestToken = newToken()
