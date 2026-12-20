@@ -106,18 +106,53 @@ func shortCmd(cmd string) string {
 	return cmd
 }
 
-var reDHCP = regexp.MustCompile(`^(DHCP[A-Z]+)(?:\(([^)]+)\))?\s+(\S+)\s+([0-9a-fA-F:]+)(?:\s+(.+))?$`)
+// DHCP 报文字段顺序因事件而异：DISCOVER 只有 MAC，ACK/REQUEST 是 MAC + IP + 可选主机名。
+// 组3=MAC，组4=IP 或主机名（可选），组5=主机名（可选）。
+var reDHCP = regexp.MustCompile(`^(DHCP[A-Z]+)(?:\(([^)]+)\))?\s+(\S+)(?:\s+(\S+))?(?:\s+(.+))?$`)
+
+// isMACAddr 判断是否为 6 组十六进制的 MAC（aa:bb:cc:dd:ee:ff）。
+func isMACAddr(s string) bool {
+	parts := strings.Split(s, ":")
+	if len(parts) != 6 {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) != 2 {
+			return false
+		}
+		for _, c := range p {
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 func humanDHCP(s string) string {
 	m := reDHCP.FindStringSubmatch(s)
 	if len(m) == 0 {
 		return ""
 	}
-	kind, iface, ip, mac, name := m[1], m[2], m[3], m[4], m[5]
-	name = strings.TrimSpace(name)
-	who := name
-	if who == "" {
-		who = mac
+	kind, iface, mac := m[1], m[2], m[3]
+	third, fourth := strings.TrimSpace(m[4]), strings.TrimSpace(m[5])
+	// dnsmasq: DISCOVER 只有 MAC；ACK/REQUEST 为 MAC IP [hostname]。
+	ip, name := "", ""
+	if third != "" && !isMACAddr(third) {
+		// 组4 不是 MAC → 是 IP（兼容旧格式 "IP MAC" 里 IP 在前的情况）
+		ip = third
+		if fourth != "" {
+			name = fourth
+		}
+	} else if isMACAddr(third) && fourth != "" {
+		if isMACAddr(fourth) {
+			// 组4 还是 MAC → 旧格式 "IP MAC"，这里 fourth 当 MAC，third 才是 IP（已处理）
+			mac = fourth
+		} else if strings.Contains(fourth, ".") || strings.Contains(fourth, ":") {
+			ip = fourth // MAC IP
+		} else {
+			name = fourth // MAC hostname
+		}
 	}
 	verb := map[string]string{
 		"DHCPDISCOVER": "发现设备",
@@ -134,7 +169,17 @@ func humanDHCP(s string) string {
 	if iface != "" {
 		net = "（" + iface + "）"
 	}
-	return fmt.Sprintf("%s %s：%s%s", verb, who, ip, net)
+	// 有 IP 时显示 IP（主机名有就带上）；无 IP 时（DISCOVER）显示 MAC。
+	if ip == "" {
+		if name != "" {
+			return fmt.Sprintf("%s %s：%s%s", verb, name, mac, net)
+		}
+		return fmt.Sprintf("%s %s%s", verb, mac, net)
+	}
+	if name != "" {
+		return fmt.Sprintf("%s %s：%s%s", verb, name, ip, net)
+	}
+	return fmt.Sprintf("%s：%s%s", verb, ip, net)
 }
 
 func humanSmart(s string) string {
@@ -326,8 +371,76 @@ var reDDNS = regexp.MustCompile(`^(\S+):\s+Updating IP at DDNS provider failed`)
 
 // ---- 自定义语义转写规则 ----
 
+// 简单模式支持的占位符 → 正则片段（用于从日志里提取变量）。
+var containsVars = map[string]string{
+	"<MAC>": `((?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})`,
+	"<IP>":  `(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})`,
+	"<数字>":  `(\d+)`,
+	"<整数>":  `(\d+)`,
+	"<用户>":  `([\w.\-]+)`,
+	"<词>":   `(\S+)`,
+	"<任意>":  `(.+?)`,
+}
+
+// varPlaceholderRE 匹配包含词里的占位符。
+var varPlaceholderRE = regexp.MustCompile(`<[^<>]+>`)
+
+// applyContainsWithVars 简单模式匹配：
+//   - 含占位符：把占位符转成捕获组做正则匹配，提取到的值替换 Replace 里的同名占位符；
+//   - 无占位符：退化为「空格分词、全部包含」的字面匹配，Replace 原样输出。
+func applyContainsWithVars(pattern, replace, msg string) (string, bool) {
+	if !varPlaceholderRE.MatchString(pattern) {
+		// 无占位符：原来的字面「全部包含」。
+		all := true
+		for _, t := range splitTerms(pattern) {
+			if !strings.Contains(strings.ToLower(msg), strings.ToLower(t)) {
+				all = false
+				break
+			}
+		}
+		if all {
+			return replace, true
+		}
+		return "", false
+	}
+	// 有占位符：构造正则，记录每个占位符对应的捕获组序号。
+	var b strings.Builder
+	b.WriteString("(?is)") // 忽略大小写 + . 匹配换行
+	names := []string{}
+	last := 0
+	for _, loc := range varPlaceholderRE.FindAllStringIndex(pattern, -1) {
+		b.WriteString(regexp.QuoteMeta(pattern[last:loc[0]]))
+		ph := pattern[loc[0]:loc[1]]
+		frag, ok := containsVars[ph]
+		if !ok {
+			// 未知占位符当字面文本处理
+			b.WriteString(regexp.QuoteMeta(ph))
+		} else {
+			b.WriteString(frag)
+			names = append(names, ph)
+		}
+		last = loc[1]
+	}
+	b.WriteString(regexp.QuoteMeta(pattern[last:]))
+	re, err := regexp.Compile(b.String())
+	if err != nil {
+		return "", false
+	}
+	m := re.FindStringSubmatch(msg)
+	if m == nil {
+		return "", false
+	}
+	out := replace
+	for i, name := range names {
+		if i+1 < len(m) {
+			out = strings.ReplaceAll(out, name, m[i+1])
+		}
+	}
+	return out, true
+}
+
 // applyHumanRules 依次尝试启用的自定义规则，命中第一条即返回替换结果。
-// 简单模式（contains）：Pattern 按空格分词，日志同时包含所有词即命中，输出 Replace 纯文本；
+// 简单模式（contains）：空格分词全部命中；支持 <MAC>/<IP>/<数字>/<用户> 等占位符提取变量；
 // 正则模式（regex）：Pattern 是正则，Replace 支持 $1/$2 捕获组。
 func applyHumanRules(app, msg string, rules []HumanRule) (string, bool) {
 	for _, r := range rules {
@@ -338,16 +451,9 @@ func applyHumanRules(app, msg string, rules []HumanRule) (string, bool) {
 			continue
 		}
 		if r.Mode != "regex" {
-			// 简单模式：空格分词，全部命中（忽略大小写）→ 用替换文本整体显示
-			all := true
-			for _, t := range splitTerms(r.Pattern) {
-				if !strings.Contains(strings.ToLower(msg), strings.ToLower(t)) {
-					all = false
-					break
-				}
-			}
-			if all {
-				return r.Replace, true
+			// 简单模式：支持占位符变量；无占位符时退化为纯字面「全部包含」。
+			if out, ok := applyContainsWithVars(r.Pattern, r.Replace, msg); ok {
+				return out, true
 			}
 			continue
 		}
@@ -440,8 +546,9 @@ func builtinHumanRules() []BuiltinHumanRule {
 		{"定时任务", "pam_unix(cron:session): session opened/closed for user ...", "定时任务会话创建/结束（root）"},
 		{"定时任务", "(root) CMD (/usr/local/bin/disk-idle-sleep.sh)", "执行定时任务：硬盘空闲休眠检查"},
 		{"定时任务", "(root) CMD (... run-parts ...)", "执行定时任务：每小时/每日任务"},
-		{"DHCP", "DHCPACK(br-lan) <IP> <MAC> <设备名>", "确认地址给 <设备名>：<IP>（br-lan）"},
-		{"DHCP", "DHCPREQUEST(br-lan) <IP> <MAC>", "设备请求地址：<IP>（br-lan）"},
+		{"DHCP", "DHCPDISCOVER(br-lan) <MAC>", "发现设备 <MAC>（br-lan）"},
+		{"DHCP", "DHCPACK(br-lan) <MAC> <IP> <设备名>", "确认地址给 <设备名>：<IP>（br-lan）"},
+		{"DHCP", "DHCPREQUEST(br-lan) <MAC> <IP>", "设备请求地址：<IP>（br-lan）"},
 		{"DHCP", "DHCPOFFER/DISCOVER/NAK/RELEASE", "保留地址 / 发现设备 / 拒绝 / 释放"},
 		{"网络", "Network device '<设备>' link is up/down", "网络设备已连接/断开：<设备>"},
 		{"网络", "Interface '<接口>' is now up", "网络接口已连接：<接口>"},

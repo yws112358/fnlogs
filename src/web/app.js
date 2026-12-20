@@ -845,8 +845,10 @@ async function openHumanTable() {
       </div>
       <div data-pane="custom">
         <div class="hint-tip" style="margin-bottom:8px">
-          简单模式（推荐）：<b>包含词</b>填日志里必须同时出现的几个词（空格分隔），<b>显示为</b>填要显示的中文，不用写正则。例：包含词 <b>Failed password</b>，显示为 <b>SSH 登录失败</b>。<br>
-          需要提取 IP/用户等细节时再切到<b>正则模式</b>（支持 <b>$1</b> 捕获组）。适用程序留空表示所有程序。
+          简单模式（推荐）：<b>包含词</b>填日志里必须同时出现的几个词（空格分隔），<b>显示为</b>填要显示的中文，不用写正则。<br>
+          想提取变量？直接在包含词里用占位符，显示为里同样引用即可：<b>&lt;MAC&gt;</b> MAC 地址、<b>&lt;IP&gt;</b> IP 地址、<b>&lt;数字&gt;</b>、<b>&lt;用户&gt;</b>、<b>&lt;词&gt;</b>、<b>&lt;任意&gt;</b>。<br>
+          例：包含词 <code>DHCPDISCOVER(br-lan) &lt;MAC&gt;</code>，显示为 <code>发现设备 &lt;MAC&gt;</code> → 自动把 MAC 填进去。<br>
+          更复杂的再切<b>正则模式</b>（支持 <b>$1</b> 捕获组）。适用程序留空表示所有程序。
         </div>
         <div class="hm-scroll" style="max-height:34vh">
           <div id="hmRules"></div>
@@ -878,7 +880,7 @@ async function openHumanTable() {
         <option value="regex" ${regex ? 'selected' : ''}>正则</option>
       </select>
       <input type="text" data-k="app" value="${esc(r.app || '')}" placeholder="程序(可空)">
-      <input type="text" data-k="pattern" value="${esc(r.pattern || '')}" placeholder="${regex ? '匹配正则' : '日志包含这些词(空格分隔)'}">
+      <input type="text" data-k="pattern" value="${esc(r.pattern || '')}" placeholder="${regex ? '匹配正则' : '包含词，可用 <MAC> <IP> 等占位符'}">
       <input type="text" data-k="replace" value="${esc(r.replace || '')}" placeholder="显示为">
       <button class="btn ghost sm" data-del="${i}" title="删除">×</button>
     </div>`;
@@ -929,7 +931,7 @@ async function openHumanTable() {
     const sel = e.target.closest('select[data-k="mode"]'); if (!sel) return;
     const regex = sel.value === 'regex';
     const pat = sel.closest('.hm-rule').querySelector('[data-k="pattern"]');
-    if (pat) pat.placeholder = regex ? '匹配正则' : '日志包含这些词(空格分隔)';
+    if (pat) pat.placeholder = regex ? '匹配正则' : '包含词，可用 <MAC> <IP> 等占位符';
   };
   // 实时测试
   $('#hmTestBtn', wrap).onclick = async () => {
