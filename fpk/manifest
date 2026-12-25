@@ -1,5 +1,5 @@
 appname=fnlogs
-version=1.8.0
+version=1.8.2
 display_name=日志中心
 desc=飞牛原生「设备日志中心」：把这台 NAS 变成局域网里的 syslog 服务器，集中接收路由器、交换机、AP、摄像头、Linux 主机、PVE 等外部设备的日志，长期归档并按天/按容量自动清理。内置全文检索（含中文子串）、按设备与级别筛选、实时日志流、设备自动发现与别名、关键词告警（PushPlus/Bark/企业微信/钉钉/飞书/邮件/Webhook，带标题的结构化消息，PushPlus 默认纯文本适配微信深色主题）与 CSV 导出。常见英文日志自动转写为中文短句，原文保留可查。除标准 syslog（UDP/TCP，RFC 3164 与 RFC 5424）外，还支持 HTTP 写入、共享目录日志文件监视，并可只读采集飞牛OS本地事件日志（logger_data.db3），不需要在设备上装 agent。
 source=thirdparty

@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bufio"
+	"crypto/subtle"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -80,20 +81,67 @@ func (a *App) Routes() http.Handler {
 	return a.withAuth(root)
 }
 
-// withAuth：通过飞牛网关访问时天然带 NAS 登录态；直连端口时若设置了访问密码则要求 Basic Auth。
+// connKindKey 在连接级上下文里标记请求是否来自统一网关的 Unix Socket。
+type connKindKey struct{}
+
+// viaGatewayConn 判断该请求是否来自统一网关的 Unix Socket 连接。
+// 由 http.Server.ConnContext 在连接建立时写入上下文；TCP 直连（8622）为 false。
+func viaGatewayConn(r *http.Request) bool {
+	v, _ := r.Context().Value(connKindKey{}).(bool)
+	return v
+}
+
+// isAPIPath 判断路径是否为管理/日志接口（含网关前缀形式）。
+func isAPIPath(p string) bool {
+	return strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, gwPrefix+"/api/")
+}
+
+// isIngestPath 判断路径是否为自带 Token 校验的写入端点（直连可访问）。
+func isIngestPath(p string) bool {
+	switch p {
+	case "/api/ingest", "/api/ingest/", gwPrefix + "/api/ingest", gwPrefix + "/api/ingest/":
+		return true
+	}
+	return false
+}
+
+// directAuthorized 校验直连请求的 HTTP Basic 账密（用户名 + 直连访问密码）。
+// 用恒定时间比较，避免时序侧信道泄露密码。
+func directAuthorized(r *http.Request, cfg Config) bool {
+	if cfg.WebPass == "" || cfg.WebUser == "" {
+		return false
+	}
+	u, p, ok := r.BasicAuth()
+	if !ok {
+		return false
+	}
+	uOK := subtle.ConstantTimeCompare([]byte(u), []byte(cfg.WebUser)) == 1
+	pOK := subtle.ConstantTimeCompare([]byte(p), []byte(cfg.WebPass)) == 1
+	return uOK && pOK
+}
+
+// withAuth 鉴权中间件：
+//   - 统一网关（Unix Socket）请求由 fnOS 完成登录校验并注入 X-Trim-* 头，直接信任；
+//   - 直连 TCP 请求不信任任何 X-Trim-* 头（可被外部伪造），除自带 Token 校验的 /api/ingest 外，
+//     管理、日志查询/导出与页面一律要求 HTTP Basic 账密（用户名 + 直连访问密码）。
 func (a *App) withAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg := getCfg()
-		if cfg.WebPass != "" && r.Header.Get("X-Trim-Userid") == "" {
-			if u, p, ok := r.BasicAuth(); !ok || u != "admin" || p != cfg.WebPass {
-				w.Header().Set("WWW-Authenticate", `Basic realm="fnlogs"`)
-				http.Error(w, "需要登录", http.StatusUnauthorized)
+		// 直连 TCP（非网关 Unix Socket）请求一律强制鉴权，防 X-Trim-* 头伪造绕过
+		if !viaGatewayConn(r) {
+			if !isIngestPath(r.URL.Path) && !directAuthorized(r, cfg) {
+				w.Header().Set("WWW-Authenticate", `Basic realm="fnlogs", charset="UTF-8"`)
+				if isAPIPath(r.URL.Path) {
+					fail(w, http.StatusUnauthorized, "需要登录：请使用直连用户名与访问密码（Basic Auth）")
+				} else {
+					http.Error(w, "需要登录", http.StatusUnauthorized)
+				}
 				return
 			}
 		}
-		// 写操作只允许管理员（网关会带 X-Trim-Isadmin）
-		if r.Method != http.MethodGet && r.Header.Get("X-Trim-Userid") != "" &&
-			r.Header.Get("X-Trim-Isadmin") == "false" && strings.HasPrefix(r.URL.Path, "/api/") {
+		// 写操作只允许管理员（仅网关转发时存在可信的 X-Trim-Isadmin；直连 Basic 账密本身即管理员）
+		if viaGatewayConn(r) && r.Method != http.MethodGet && r.Header.Get("X-Trim-Userid") != "" &&
+			r.Header.Get("X-Trim-Isadmin") == "false" && isAPIPath(r.URL.Path) {
 			fail(w, http.StatusForbidden, "只有管理员可以修改配置")
 			return
 		}

@@ -76,6 +76,16 @@ func main() {
 		Handler:           app.Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		// 连接级鉴权：标记该请求是否来自统一网关的 Unix Socket。
+		// 直连 TCP（8622，可能被端口映射/反代暴露）标记为 false，
+		// withAuth 据此强制 HTTP Basic 账密，绝不信可伪造的 X-Trim-* 头。
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			unix := false
+			if c != nil && c.LocalAddr() != nil {
+				unix = c.LocalAddr().Network() == "unix"
+			}
+			return context.WithValue(ctx, connKindKey{}, unix)
+		},
 	}
 
 	// 端口直连：局域网设备可以直接打开，也可作为 HTTP 写入端点
